@@ -34,8 +34,31 @@ function dict_file(): string { $dir = rtrim((string)cfg('cache_dir'), '/') . '/d
 function dict_get(): array
 {
     static $d = null;
-    if ($d === null) { $d = cache_read(dict_file()) ?: []; $d += ['ids' => [], 'ko' => [], 'zh' => []]; }
+    if ($d === null) {
+        $d = cache_read(dict_file()) ?: []; $d += ['ids' => [], 'ko' => [], 'zh' => []];
+        // 舊檔裡學錯的對照（見 dict_pair_ok）讀進來時就略過
+        foreach ($d['zh'] as $zh => $ko) if (!dict_pair_ok((string)$zh, (string)$ko)) unset($d['zh'][$zh]);
+        foreach ($d['ko'] as $ko => $zh) if (!dict_rev_ok((string)$zh, (string)$ko)) unset($d['ko'][$ko]);
+    }
     return $d;
+}
+/**
+ * 韓文名看起來像真的韓文名才收：
+ * 官方韓文版有些道具沒翻（仍是中文，例如「[寶石鼠保姆]升星銀卡」「<春風>博流蓋爾頭盔」），
+ * 同一個 ITEM_ID 又會對到別張升星卡、別的箱子，會學成錯的對照；也有名稱後面黏著翻譯備註（「--- **참고:** …」）。
+ * 品質標記 [優][良][普] 韓文版也照用中文，不算。
+ */
+function dict_pair_ok(string $zh, string $ko): bool
+{
+    if ($zh === '' || $ko === '' || mb_strlen($ko) > 60) return false;
+    if (str_contains($ko, '**') || str_contains($ko, '---') || str_contains($ko, "\n")) return false;
+    $core = preg_replace('/\[[優良普]\]$/u', '', $ko);
+    return !preg_match('/[\x{3400}-\x{9FFF}\x{F900}-\x{FAFF}]/u', (string)$core);   // 只看漢字本身（\p{Han} 會把「」也算進去）
+}
+/** 韓文→中文（韓文版市場顯示中文名用）：韓文版沒翻、仍是中文的名稱，只要含有對到的中文名就算對（「<春風>博流蓋爾頭盔」→「博流蓋爾頭盔」） */
+function dict_rev_ok(string $zh, string $ko): bool
+{
+    return dict_pair_ok($zh, $ko) || ($zh !== '' && mb_strlen($ko) <= 60 && str_contains($ko, $zh));
 }
 /** @param array $pairs [[id|null, zhName, koName], …] */
 function dict_learn(array $pairs): void
@@ -45,10 +68,10 @@ function dict_learn(array $pairs): void
     $d = dict_get(); $changed = false;
     foreach ($pairs as [$id, $zh, $ko]) {
         $zh = strip_br($zh); $ko = strip_br($ko);            // 對照一律不含 [ ]，查的時候再補回
-        if ($zh === '' || $ko === '') continue;
+        if ($zh === '' || $ko === '' || !dict_rev_ok($zh, $ko)) continue;
         if ($id && (($d['ids'][$id] ?? null) !== $zh)) { $d['ids'][$id] = $zh; $changed = true; }
         if (($d['ko'][$ko] ?? null) !== $zh) { $d['ko'][$ko] = $zh; $changed = true; }
-        if (($d['zh'][$zh] ?? null) !== $ko) { $d['zh'][$zh] = $ko; $changed = true; }
+        if (dict_pair_ok($zh, $ko) && ($d['zh'][$zh] ?? null) !== $ko) { $d['zh'][$zh] = $ko; $changed = true; }
     }
     if (!$changed) return;
     $file = dict_file();

@@ -106,7 +106,7 @@ Promise.all([api('hot'), petKo]).then(([d, pk]) => {
   if (!list.length) return;
   const box = $('#hot');
   const labelOf = k => { const n = typeof k === 'string' ? k : k.n, kn = typeof k === 'string' ? '' : k.kn; return (kn && kn !== n ? kn : '') || pk['n:' + n] || n; };
-  $('.chips', box).innerHTML = list.map(k => { const n = typeof k === 'string' ? k : k.n; return `<a class="chip" href="${BASE}${LANG === 'ko' ? 'ko/' : ''}market/${PREVIEW ? 'index.html' : ''}?q=${encodeURIComponent(n)}">${esc(labelOf(k))}</a>`; }).join('');
+  $('.chips', box).innerHTML = list.map(k => { const n = typeof k === 'string' ? k : k.n; return `<a class="chip" href="${BASE}${LANG === 'ko' ? 'ko/' : ''}market/${PREVIEW ? 'index.html' : ''}?q=${encodeURIComponent(n)}"${LANG === 'ko' && labelOf(k) === n && /[\u4e00-\u9fff]/.test(n) ? ' lang="zh-Hant"' : ''}>${esc(labelOf(k))}</a>`; }).join('');
   box.hidden = false;
   // 韓文站：輪播的搜尋範例只用有韓文名的熱門詞，沒有就保留預設的韓文範例
   const ex = list.slice(0, 6).map(k => LANG === 'ko' ? labelOf(k) : (typeof k === 'string' ? k : k.n));

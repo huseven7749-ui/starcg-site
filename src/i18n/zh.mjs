@@ -873,7 +873,7 @@ export default {
   'mk.pet.quick': '名稱快速篩選',
   'mk.pet.quickPh': '例如：鳥人',
   'mk.pet.name': '寵物名稱',
-  'mk.pet.nameAll': '全部寵物（{n}）',
+  'mk.pet.nameAll': '全部（{n}）',
   'mk.pet.hint': '不選名稱會列出所有符合的寵物攤位，可用下方的滿星、滿技、滿檔與等級區間篩選。',
   'mk.adv': '篩選與顯示',
   'mk.server': '分流',
