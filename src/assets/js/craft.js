@@ -13,9 +13,10 @@ const S = { cat: CATS.includes(saved.cat) ? saved.cat : 'weapon-sword', q: '', l
 let ITEMS = [], BY_ID = new Map(), BY_NAME = new Map(), COST = null;
 // 成本設定：工時價格、特殊材料價格（使用者填的，存在這台裝置）
 const CKEY = 'sc.craft.cost';
-const CS = (() => { const v = store.get(CKEY) || {}; return { labor: Number(v.labor) > 0 ? Number(v.labor) : null, free: Number(v.free) > 0 ? Number(v.free) : 0, prices: v.prices && typeof v.prices === 'object' ? v.prices : {}, all: false }; })();
-const saveCost = () => store.set(CKEY, { labor: CS.labor, free: CS.free, prices: CS.prices });
-const costOpt = () => ({ labor: CS.labor ?? COST.labor, prices: CS.prices, recipes: BY_NAME });
+// ruby：露比魔力的製作費是星詠魔力的兩倍
+const CS = (() => { const v = store.get(CKEY) || {}; return { labor: Number(v.labor) > 0 ? Number(v.labor) : null, free: Number(v.free) > 0 ? Number(v.free) : 0, prices: v.prices && typeof v.prices === 'object' ? v.prices : {}, ruby: v.ruby === true, all: false }; })();
+const saveCost = () => store.set(CKEY, { labor: CS.labor, free: CS.free, prices: CS.prices, ruby: CS.ruby });
+const costOpt = () => ({ labor: CS.labor ?? COST.labor, prices: CS.prices, recipes: BY_NAME, feeMult: CS.ruby ? 2 : 1 });
 const costIt = it => COST ? costOf(it, COST, costOpt()) : null;
 const G = v => fmt(Math.round(v));
 const save = () => store.set(KEY, { cat: S.cat, list: S.list });
@@ -116,6 +117,7 @@ function renderSet() {
   $('#cr-labor').placeholder = String(COST.labor);
   if (document.activeElement !== $('#cr-labor')) $('#cr-labor').value = CS.labor ?? '';
   if (document.activeElement !== $('#cr-free')) $('#cr-free').value = CS.free || '';
+  $('#cr-ruby').checked = CS.ruby;
   $('#cr-free-per').textContent = T('cr.freePer', { p: fmt(CS.labor ?? COST.labor) });
   $('#cr-set-all').setAttribute('aria-pressed', String(CS.all));
   const list = specialList();
@@ -148,6 +150,7 @@ async function init() {
   const rerender = debounce(() => { renderList(); renderPlan(); }, 200);
   $('#cr-labor').addEventListener('input', e => { const v = Math.round(Number(e.target.value)); CS.labor = v > 0 ? v : null; saveCost(); $('#cr-free-per').textContent = T('cr.freePer', { p: fmt(CS.labor ?? COST.labor) }); rerender(); });
   $('#cr-free').addEventListener('input', e => { const v = Number(e.target.value); CS.free = v > 0 ? Math.round(v * 100) / 100 : 0; saveCost(); rerender(); });
+  $('#cr-ruby').addEventListener('change', e => { CS.ruby = e.target.checked; saveCost(); renderList(); renderPlan(); });
   $('#cr-set-list').addEventListener('input', e => {
     const inp = e.target.closest('[data-sp]'); if (!inp) return;
     const n = inp.dataset.sp, v = inp.value === '' ? null : Math.max(0, Math.round(Number(inp.value) || 0));
@@ -156,7 +159,7 @@ async function init() {
     saveCost(); rerender();
   });
   $('#cr-set-all').addEventListener('click', () => { CS.all = !CS.all; renderSet(); });
-  $('#cr-set-reset').addEventListener('click', () => { CS.labor = null; CS.prices = {}; CS.free = 0; saveCost(); renderSet.force = true; renderList(); renderPlan(); renderSet.force = false; toast(T('cr.setResetDone')); });
+  $('#cr-set-reset').addEventListener('click', () => { CS.labor = null; CS.prices = {}; CS.free = 0; CS.ruby = false; saveCost(); renderSet.force = true; renderList(); renderPlan(); renderSet.force = false; toast(T('cr.setResetDone')); });
 
   $('#cr-q').addEventListener('input', debounce(e => { S.q = e.target.value; S.all = false; renderList(); }, 150));
   $('#cr-cats').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; S.cat = b.value; S.q = ''; $('#cr-q').value = ''; S.all = false; renderList(); save(); });

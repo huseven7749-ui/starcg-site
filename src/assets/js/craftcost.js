@@ -30,7 +30,7 @@ export function kindOf(name, D, recipes) {
 /**
  * 算一個配方做 1 件的成本
  * @param it 配方 { n, lv, m:[[材料, 數量]], cat }
- * @param opt { labor, prices: {特殊材料: 價格}, recipes: Map(名稱→配方) }
+ * @param opt { labor, prices: {特殊材料: 價格}, recipes: Map(名稱→配方), feeMult: 製作費倍率（露比魔力 2，預設 1） }
  */
 export function costOf(it, D, opt = {}, depth = 0) {
   const rows = [];
@@ -40,7 +40,8 @@ export function costOf(it, D, opt = {}, depth = 0) {
     mat += r.mat; work += r.work;
     rows.push(r);
   }
-  const fee = feeOf(it, D);
+  // 中間成品（蕃茄醬、法國面包…）也是自己做的，往下算時一樣套用倍率
+  const fee = feeOf(it, D) * (opt.feeMult || 1);
   const total = mat + work + fee;
   const out = { rows, mat, work, fee, total, need: rows.some(r => r.need) };
   if (it.cat === 'food' || it.cat === 'potion') out.box = total * D.box.n + D.box.fee;

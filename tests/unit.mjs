@@ -407,6 +407,13 @@ t('生產成本：曲刀（站長試算表算法）', () => {
   assert.equal(specialsOf(items, D).get('魔族的水晶'), 60000);
   const box = costOf(recipes.get('炒面面包'), D, { recipes });
   assert.ok(box.rows.every(x => x.kind === 'craft') && box.box > box.total * 60);
+  // 露比魔力：製作費兩倍，材料與工時不變；中間成品的製作費也 ×2
+  const ruby = costOf(recipes.get('曲刀'), D, { recipes, prices: { 鋼騎之礦: 2500, 魔族的水晶: 25000 }, feeMult: 2 });
+  assert.equal(ruby.fee, 4800);
+  assert.equal(ruby.mat, r.mat);
+  assert.equal(ruby.total - r.total, 2400);
+  const box2 = costOf(recipes.get('炒面面包'), D, { recipes, feeMult: 2 });
+  assert.equal(box2.total - box.total, 120 + 40 + 60);   // 炒面面包 6 級 120＋法國面包 40＋炒面 60
 });
 
 console.log(`\n全部 ${n} 項通過`);

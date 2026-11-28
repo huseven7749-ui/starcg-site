@@ -2102,6 +2102,8 @@ html[data-view="mobile"] .al-item .al-c { grid-column: 3; }
 .cr-labor { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 8px 0 4px; font-weight: 700; }
 .cr-labor input { width: 120px; }
 .cr-labor small { flex-basis: 100%; font-weight: 500; }
+.cr-ruby { margin: 10px 0 4px; }
+.cr-ruby small { display: block; margin-top: 4px; }
 .cr-sphead { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
 .cr-sphead .cr-sub { margin: 0; }
 .cr-sphead .chip[aria-pressed="true"] { background: var(--pink); color: #fff; border-color: var(--pink); }
