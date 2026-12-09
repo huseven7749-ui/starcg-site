@@ -1,6 +1,6 @@
 // 市場查價器：市價比較、批次採購、資料管理
 import { $, $$, T, api, esc, fmt, fmtWan, rates, loadFx, store, copy, toast, normName, petImgSrc, itemImgSrc, downloadCsv, debounce, PREVIEW, spriteImg, emptyState, runningState, tipHtml, dn, LANG, kn, BASE } from './core.js';
-import { decodeAlloc, gradeMeta, tierOf } from './petcalc.js';
+import { tierOf } from './petcalc.js';
 import { lineChart } from './chart.js';
 import { tradeStats, dailyWeighted, pricingRef, trialPrice, inPeriod, stripBr, twTime, FEE } from './mkstats.js';
 import { loadCatalog, EQ_CATS, eqCatName } from './catalog.js';
@@ -25,7 +25,7 @@ const DEFAULTS = { kind: 'all', exact: false, sv: '', cur: 'all', range: '30d', 
 const S = {
   ...DEFAULTS, ...(store.get(CFG_KEY) || {}),
   q: '', mode: 'query', browseNames: [], eqCat: '', eqLv: '', eqName: '', petList: 'dex', petQuick: '', petName: '',
-  pf: { star: false, full: false, skill: false, slot: '', lvMin: '', lvMax: '' },
+  pf: { slot: '', lvMin: '', lvMax: '' },
   data: null, rows: [], hist: null, histPages: 3, histCur: null, histName: '', histShow: 30, expanded: new Set(), token: 0, tab: 'listing', cat: null,
   trial: { price: '', c: 0 },
 };
@@ -126,7 +126,7 @@ function syncFilterUi() {
   seg(el.sv, S.sv); seg(el.cur, S.cur); seg($('#mk-cur-quick'), S.cur); seg(el.src, S.src);
   el.range.value = S.range; el.sort.value = S.sort; el.view.value = S.view;
   el.need.hidden = S.view !== 'need'; el.need.value = S.need;
-  $('#pf-star').checked = S.pf.star; $('#pf-full').checked = S.pf.full; $('#pf-skill').checked = S.pf.skill; $('#pf-slot').value = S.pf.slot;
+  $('#pf-slot').value = S.pf.slot;
   $('#pf-lv-min').value = S.pf.lvMin; $('#pf-lv-max').value = S.pf.lvMax;
   const n = [S.sv, S.cur !== 'all', S.range !== '30d', S.src !== 'official', S.sort !== 'value', S.view !== 'all'].filter(Boolean).length;
   $('#mk-adv-count').hidden = !n; $('#mk-adv-count').textContent = n;
@@ -307,12 +307,8 @@ function flatten(d) {
     if (S.kind === 'equip' || S.kind === 'item') continue;
     const r = { ...p, pet: true, stall: stalls[p.s] || {} };
     const gp = c?.petByName.get(normName(p.n));
+    // 2026-12 起官方市場不再提供檔次（AllocPoint），掉檔／滿檔／滿星／滿技的標示與篩選已拿掉
     r.gp = gp; r.race = gp?.race || ''; r.tier = gp ? tierOf(gp.cardTier) : '';
-    if (gp) {
-      const base = r.ap ? decodeAlloc(r.ap) : null, star = r.pa ? decodeAlloc(r.pa) : null;
-      const m = gradeMeta(gp, base, star, r.sl);
-      r.meta = m ? { ...m, fullSkill: !!(m.maxStar && m.skillDrop === 0), base } : null;
-    }
     if (S.mode === 'browse-pet') {
       if (S.petList === 'bounty' && !c?.bountyPetSet.has(normName(p.n))) continue;
       if (S.petQuick && !normName(p.n).includes(normName(S.petQuick))) continue;
@@ -325,16 +321,13 @@ function flatten(d) {
 
 // ───────────────── 篩選與檢視 ─────────────────
 const lvNum = v => { const n = Math.floor(Number(v)); return v !== '' && n > 0 ? n : null; };
-const petFilterOn = () => S.pf.star || S.pf.full || S.pf.skill || S.pf.slot || lvNum(S.pf.lvMin) != null || lvNum(S.pf.lvMax) != null;
+const petFilterOn = () => S.pf.slot || lvNum(S.pf.lvMin) != null || lvNum(S.pf.lvMax) != null;
 function filteredRows() {
   const lo = lvNum(S.pf.lvMin), hi = lvNum(S.pf.lvMax);
   return S.rows.filter(r => {
     if (S.cur !== 'all' && r.c !== Number(S.cur)) return false;
     if (S.sv && String(r.stall.sv) !== S.sv) return false;
     if (r.pet) {
-      if (S.pf.star && !r.meta?.maxStar) return false;
-      if (S.pf.full && !r.meta?.full) return false;
-      if (S.pf.skill && !r.meta?.fullSkill) return false;
       if (S.pf.slot && String(r.sl) !== S.pf.slot) return false;
       if (lo != null && (r.lv || 1) < lo) return false;
       if (hi != null && (r.lv || 1) > hi) return false;
@@ -547,13 +540,6 @@ function petTags(r) {
   if (!r.race && TRIBES[r.tb]) out.push(`<span class="stat-chip">${esc(T('dmg.rc.' + TRIBES[r.tb]))}</span>`);
   if (r.ml) out.push(`<span class="stat-chip">${esc(T('pet.master', { n: r.ml }))}</span>`);
   if (r.el) out.push(`<span class="stat-chip">${r.el.map((v, i) => (v > 0 ? `${esc(T('pet.el.' + ELEMS[i]))}<b>${v / 10}</b>` : '')).filter(Boolean).join(' ')}</span>`);
-  const m = r.meta;
-  if (m?.drop != null) {
-    const title = `${T('pet.grades')} ${m.base.join('/')}（${r.gp.bp.join('/')}）`;
-    out.push(m.full ? `<span class="badge b-ok" title="${esc(title)}">${esc(T('pet.full'))}</span>` : `<span class="badge b-warn" title="${esc(title)}">${esc(T('pet.drop', { n: m.drop }))}</span>`);
-  }
-  if (m?.totalStar != null) out.push(m.maxStar ? `<span class="badge b-pink">${esc(T('pet.maxStar'))}</span>` : `<span class="badge b-gray">${esc(T('pet.star', { n: m.totalStar }))}</span>`);
-  if (m?.fullSkill) out.push(`<span class="badge b-lav">${esc(T('mk.fullSkill'))}</span>`);
   return out.join('');
 }
 
@@ -848,7 +834,7 @@ el.q.addEventListener('blur', () => setTimeout(closeSugg, 150));
 function clearAll() {
   S.token++;                                        // 未完成的查詢不再填回結果
   Object.assign(S, DEFAULTS, { q: '', mode: 'query', browseNames: [], eqCat: '', eqLv: '', eqName: '', petList: 'dex', petQuick: '', petName: '', data: null, rows: [], hist: null, histName: '', trial: { price: '', c: 0 } });
-  S.pf = { star: false, full: false, skill: false, slot: '', lvMin: '', lvMax: '' };
+  S.pf = { slot: '', lvMin: '', lvMax: '' };
   el.q.value = ''; $('#pet-quick').value = '';
   saveCfg(); writeUrl(); syncKindUi(); syncFilterUi();
   el.status.hidden = true; el.summary.hidden = true;
@@ -910,10 +896,9 @@ el.view.addEventListener('change', onFilter(() => (S.view = el.view.value)));
 el.need.addEventListener('input', debounce(onFilter(() => (S.need = Math.max(1, Math.floor(Number(el.need.value) || 1)))), 200));
 el.range.addEventListener('change', () => { S.range = el.range.value; saveCfg(); syncFilterUi(); if (S.mode === 'query' && S.q) loadHistory(S.token); });
 el.src.addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; S.src = b.value; saveCfg(); syncFilterUi(); if (S.mode === 'query' && S.q) loadHistory(S.token); });
-['star', 'full', 'skill'].forEach(k => $('#pf-' + k).addEventListener('change', onFilter(() => (S.pf[k] = $('#pf-' + k).checked))));
 $('#pf-slot').addEventListener('change', onFilter(() => (S.pf.slot = $('#pf-slot').value)));
 ['min', 'max'].forEach(k => $('#pf-lv-' + k).addEventListener('input', debounce(() => { const v = $('#pf-lv-' + k).value.trim(); onFilter(() => (S.pf[k === 'min' ? 'lvMin' : 'lvMax'] = v))(); }, 250)));
-$('#pf-clear').addEventListener('click', onFilter(() => (S.pf = { star: false, full: false, skill: false, slot: '', lvMin: '', lvMax: '' })));
+$('#pf-clear').addEventListener('click', onFilter(() => (S.pf = { slot: '', lvMin: '', lvMax: '' })));
 $('#mk-tabs').addEventListener('click', e => { const b = e.target.closest('[role=tab]'); if (b) setTab(b.dataset.tab); });
 $('#mk-main').addEventListener('click', e => { const b = e.target.closest('[role=tab]'); if (b) setMain(b.dataset.main); });
 $('#daily-day').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; dailyDay = Number(b.value); seg($('#daily-day'), dailyDay); loadDaily(); });
