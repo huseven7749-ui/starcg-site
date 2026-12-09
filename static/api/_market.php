@@ -9,6 +9,11 @@ const SC_ITEM_STATS = [
     'ITEM_MODIFYCOUNTER' => 'ctr', 'ITEM_MODIFYHITRATE' => 'hit', 'ITEM_MODIFYAVOID' => 'avd',
     'ITEM_MODIFYHP' => 'hp', 'ITEM_MODIFYFORCEPOINT' => 'mp', 'ITEM_ADM' => 'matk', 'ITEM_RSS' => 'mres',
 ];
+const SC_ITEM_STATS_NEW = [
+    'attack' => 'atk', 'defence' => 'def', 'agility' => 'agi', 'spirit' => 'spt', 'recovery' => 'rec',
+    'critical' => 'crit', 'counter' => 'ctr', 'hit_rate' => 'hit', 'avoid' => 'avd',
+    'hp' => 'hp', 'mp' => 'mp', 'magic_attack' => 'matk', 'magic_resist' => 'mres',
+];
 const SC_ITEM_RES = [
     'ITEM_POISON' => 'poison', 'ITEM_SLEEP' => 'sleep', 'ITEM_STONE' => 'stone',
     'ITEM_DRUNK' => 'drunk', 'ITEM_CONFUSION' => 'confusion', 'ITEM_AMNESIA' => 'amnesia',
@@ -328,7 +333,14 @@ function market_fetch(string $q, string $type, bool $exact, ?int $maxPagesOverri
                 if ($dmax > 0) $row['d'] = [(int)($it['ITEM_DURABILITY'] ?? 0), $dmax];
                 $st2 = [];
                 foreach (SC_ITEM_STATS as $src => $k) { $v = (int)($it[$src] ?? 0); if ($v !== 0) $st2[$k] = $v; }
+                // 2026-12 起官方改成 stats {attack: 16, …}；stats_mode 'multiplier' 表示倍率（×1.2），不是加值
+                foreach ((array)($it['stats'] ?? []) as $src => $v) {
+                    $k = SC_ITEM_STATS_NEW[$src] ?? null;
+                    if ($k === null || !is_numeric($v) || (float)$v == 0) continue;
+                    $st2[$k] = (float)$v == (int)$v ? (int)$v : round((float)$v, 2);
+                }
                 if ($st2) $row['st'] = $st2;
+                if (($it['stats_mode'] ?? '') === 'multiplier') $row['sm'] = 1;
                 $rs = [];
                 foreach (SC_ITEM_RES as $src => $k) { $v = (int)($it[$src] ?? 0); if ($v !== 0) $rs[$k] = $v; }
                 if ($rs) $row['rs'] = $rs;
@@ -355,6 +367,12 @@ function market_fetch(string $q, string $type, bool $exact, ?int $maxPagesOverri
                 $pa = pick($pet, ['PetAllocPoint', 'petAllocPoint', 'PetRandAllocPoint', 'petRandAllocPoint']);
                 if ($ap !== null) $row['ap'] = (int)str_replace(',', '', (string)$ap);
                 if ($pa !== null) $row['pa'] = (int)str_replace(',', '', (string)$pa);
+                // 2026-12 起官方不再給檔次（AllocPoint），改給種族、大師等級、地水火風
+                if (isset($pet['Tribe']) && is_numeric($pet['Tribe'])) $row['tb'] = (int)$pet['Tribe'];
+                if ((int)($pet['MasterLv'] ?? 0) > 0) $row['ml'] = (int)$pet['MasterLv'];
+                $el = [];
+                foreach (['Earth', 'Water', 'Fire', 'Wind'] as $e) $el[] = (int)($pet['Attrib_' . $e] ?? 0);
+                if (array_sum($el) > 0) $row['el'] = $el;
                 $matched[] = ['pet', $row];
             }
             if (!$matched) continue;

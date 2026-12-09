@@ -263,6 +263,7 @@ export default {
   'js.card.gold': '金卡',
   'js.pet.trans': '{n} 轉',
   'js.pet.slot': '技能 {n} 格',
+  'js.pet.master': '大師 {n}',
   'js.pet.full': '滿檔',
   'js.pet.drop': '掉 {n} 檔',
   'js.pet.star': '{n}★',

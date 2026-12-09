@@ -13,6 +13,8 @@ const RES = ['poison', 'sleep', 'stone', 'drunk', 'confusion', 'amnesia'];
 const SOUL = { 1007001: 'blue', 1007002: 'red', 1007003: 'yellow' };
 const GRADE_BY_LV = { 5: 'normal', 6: 'silver', 7: 'gold' };
 const TIER_KEY = { '金': 'gold', '銀': 'silver', '普': 'normal' };
+const TRIBES = ['human', 'dragon', 'undead', 'flying', 'insect', 'plant', 'beast', 'special', 'metal', 'evil'];   // 官方 Tribe 編號順序
+const ELEMS = ['earth', 'water', 'fire', 'wind'];
 const RANGE_DAYS = { '7d': 7, '30d': 30, '90d': 90, all: 0 };
 const ROWS_COLLAPSED = 6;
 const BROWSE_MAX = 30;
@@ -525,7 +527,10 @@ function itemTags(r) {
   if (grade) out.push(`<span class="badge b-${grade}">${esc(T('card.' + grade))}</span>`);
   if (SOUL[r.id]) out.push(`<span class="badge b-lav">${esc(T('soul.' + SOUL[r.id]))}</span>`);
   if (r.d && r.d[1] > 0) out.push(`<span class="stat-chip">${esc(T('dur'))} <b>${fmt(r.d[0])}/${fmt(r.d[1])}</b></span>`);
-  for (const k of ITEM_STATS) if (r.st[k]) out.push(`<span class="stat-chip ${r.st[k] > 0 ? 'pos' : 'neg'}">${esc(T('stat.' + k))} <b>${r.st[k] > 0 ? '+' : ''}${fmt(r.st[k])}</b></span>`);
+  // sm：官方標成倍率的飾品（索爾護腕 攻擊 ×1.2），不是 +1.2
+  for (const k of ITEM_STATS) if (r.st[k]) out.push(r.sm
+    ? `<span class="stat-chip ${r.st[k] >= 1 ? 'pos' : 'neg'}">${esc(T('stat.' + k))} <b>×${Number(r.st[k]).toFixed(1)}</b></span>`
+    : `<span class="stat-chip ${r.st[k] > 0 ? 'pos' : 'neg'}">${esc(T('stat.' + k))} <b>${r.st[k] > 0 ? '+' : ''}${fmt(r.st[k])}</b></span>`);
   for (const k of RES) if (r.rs[k]) out.push(`<span class="stat-chip">${esc(T('res.' + k))} <b>${fmt(r.rs[k])}</b></span>`);
   if (r.arg && /重來的種子/.test(r.n)) {
     out.push(String(r.arg).split('|').map(Number).map((v, i) => (v ? `<span class="stat-chip ${v > 0 ? 'pos' : 'neg'}">${esc(T('bp.' + i))} <b>${v > 0 ? '+' : ''}${v}</b></span>` : '')).join(''));
@@ -538,6 +543,10 @@ function petTags(r) {
   out.push(`<span class="stat-chip">Lv <b>${fmt(r.lv || 1)}</b></span>`);
   if (r.tr) out.push(`<span class="stat-chip"><b>${esc(T('pet.trans', { n: r.tr }))}</b></span>`);
   if (r.sl) out.push(`<span class="stat-chip">${esc(T('pet.slot', { n: r.sl }))}</span>`);
+  // 2026-12 起官方市場不給檔次，改給種族、大師等級、地水火風（圖鑑查不到種族時才用官方的）
+  if (!r.race && TRIBES[r.tb]) out.push(`<span class="stat-chip">${esc(T('dmg.rc.' + TRIBES[r.tb]))}</span>`);
+  if (r.ml) out.push(`<span class="stat-chip">${esc(T('pet.master', { n: r.ml }))}</span>`);
+  if (r.el) out.push(`<span class="stat-chip">${r.el.map((v, i) => (v > 0 ? `${esc(T('pet.el.' + ELEMS[i]))}<b>${v / 10}</b>` : '')).filter(Boolean).join(' ')}</span>`);
   const m = r.meta;
   if (m?.drop != null) {
     const title = `${T('pet.grades')} ${m.base.join('/')}（${r.gp.bp.join('/')}）`;

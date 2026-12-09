@@ -468,7 +468,7 @@ function buildPages() {
     const t = makeT(lang);
     // 腳本字典：共用部分每頁都帶，各工具的字串只放在該頁（首頁、心得頁不用載市場／迷宮的字串）
     const TOUR_PAGES = new Set(['market', 'maze', 'pets', 'damage', 'remodel', 'exchange']);   // 對應 src/assets/js/tour.js 的 TOURS
-const DICT_GROUPS = { market: 'market\\.type|pet|mk|bk|dm|eqc', pets: 'pet|eqc|pc', remodel: 'rm', exchange: 'ex', damage: 'dmg', maze: 'mz', monsters: 'mon|dmg\\.e', craft: 'cr', alerts: 'al' };
+const DICT_GROUPS = { market: 'market\\.type|pet|mk|bk|dm|eqc|dmg\\.rc', pets: 'pet|eqc|pc', remodel: 'rm', exchange: 'ex', damage: 'dmg', maze: 'mz', monsters: 'mon|dmg\\.e', craft: 'cr', alerts: 'al' };
     const fullDict = { ...LANGS.zh.dict, ...LANGS[lang].dict };
     const dictFor = id => { const re = new RegExp(`^(js|common|day|guide|tour|wel|game${DICT_GROUPS[id] ? '|' + DICT_GROUPS[id] : ''})\\.`); return Object.fromEntries(Object.entries(fullDict).filter(([k]) => re.test(k) && !/(_html|\.faq\.)/.test(k))); };
     const postPages = POSTS.filter(p => p.lang === lang).map(p => ({ id: 'post', path: postPath(p), tpl: 'post', js: null, post: p, langs: p.langs }));

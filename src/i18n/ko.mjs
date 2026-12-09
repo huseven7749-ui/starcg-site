@@ -262,6 +262,7 @@ export default {
   'js.card.gold': '골드 카드',
   'js.pet.trans': '{n}차 전생',
   'js.pet.slot': '스킬 {n}칸',
+  'js.pet.master': '마스터 {n}',
   'js.pet.full': '만랭크',
   'js.pet.drop': '랭크 -{n}',
   'js.pet.star': '{n}★',
