@@ -16,7 +16,7 @@ export const CRYSTAL = [
 // 種族剋制
 export const RACE = [['full', 0.20], ['half', 0.10], ['none', 0], ['halfRev', -0.10], ['fullRev', -0.20]];
 // 寵物加成（依卡等）
-export const PET_FULL = { normal: 0.10, silver: 0.15, gold: 0.20 };          // 滿檔加乘（露比魔力攻略網：PVP、PVE 皆生效；星詠魔力未確認）
+export const PET_FULL = { normal: 0.10, silver: 0.15, gold: 0.20 };          // 滿檔加乘（PVP、PVE 皆生效）
 export const PET_BEAST = { normal: 0.03, silver: 0.05, gold: 0.08 };         // 野獸系被動
 export const PET_REMODEL = [                                                  // 改造後首領戰增傷
   { normal: 0, silver: 0, gold: 0 },
