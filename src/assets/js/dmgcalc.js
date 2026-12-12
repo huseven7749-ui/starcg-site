@@ -16,7 +16,7 @@ export const CRYSTAL = [
 // 種族剋制
 export const RACE = [['full', 0.20], ['half', 0.10], ['none', 0], ['halfRev', -0.10], ['fullRev', -0.20]];
 // 寵物加成（依卡等）
-export const PET_FULL = { normal: 0.10, silver: 0.15, gold: 0.20 };          // 滿檔加乘（PVE）
+export const PET_FULL = { normal: 0.10, silver: 0.15, gold: 0.20 };          // 滿檔加乘（PVP、PVE 皆生效）
 export const PET_BEAST = { normal: 0.03, silver: 0.05, gold: 0.08 };         // 野獸系被動
 export const PET_REMODEL = [                                                  // 改造後首領戰增傷
   { normal: 0, silver: 0, gold: 0 },
@@ -209,7 +209,7 @@ export function magic(o) {
   return {
     base, need, spiritRate, gapRate, staff, mods: { full, beast, remodel },
     field: scene(1 + (o.race || 0), pveMul, false),       // 野外打怪
-    pk: scene(1 + (o.race || 0) / 2, 1, false),           // PK：種族效果減半、無 PVE 加成
+    pk: scene(1 + (o.race || 0) / 2, 1, false),           // PK：種族效果減半、無寵物魔法打怪 ×1.2（滿檔加乘照算）
     boss: scene(1 + (o.race || 0), pveMul, true),         // 首領戰：含改造增傷
   };
 }
