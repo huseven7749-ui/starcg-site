@@ -147,22 +147,42 @@ PHP 版（`php -S` 跑原本的 `dist/api`）和 Worker 版（`wrangler dev`）�
 - 切換當天要再下載一次 `cache.zip`，做正式搬移，步驟一樣。
 - **SiteGround 的 GitHub Actions**：切換當天才停用（見下面 S5 清單），現在不動，SiteGround 照常部署。
 
-### S5 切換當天清單（草稿）
-1. 使用者再下載一次 `cache.zip`，然後執行：
-   - `node worker/scripts/import-sg.mjs <解壓後的 cache>`
-   - `node worker/scripts/import-sg.mjs --admin-key <同一個資料夾>`
-2. `wrangler.toml` 改成 `ALERTS_ENABLED = "1"`，再執行 `node worker/scripts/deploy.mjs`。
-3. 把 starcg.online 接到 Worker：在 `wrangler.toml` 加 custom domain，DNS 由【菲律賓】分部處理，MX、SPF、DKIM、DMARC、google-site-verification 不能刪。
-4. GitHub：
-   - 把 `.github/workflows/deploy.yml` 移到 `.github/workflows-archive/deploy-siteground.yml`。移到這裡就不會再觸發，檔案也還在。
-   - `market-names.yml` 最後「觸發 Deploy」那一步拿掉。名稱清單照樣每週 commit，下次手動部署時上線。
-5. 使用者在 SiteGround 關掉 cron。
-6. 執行 `node worker/scripts/import-sg.mjs --remove`，刪掉搬資料金鑰，再刪掉 `cache.zip` 和解壓的資料夾。
+### 試搬後發現：免費版每天寫入列數用完（12/13）
+- 試搬寫了 26 萬筆成交，用完 Durable Object 免費版「每天寫入 10 萬列」的額度（每天讀取 500 萬列；00:00 UTC，也就是台灣 08:00 重置）。
+  - 之後 workers.dev 上要用到官方連線的 API 會暫時回錯誤：查價、成交、每日動態、熱門、中韓對照、價格提醒。
+  - 靜態頁面、匯率、瀏覽統計不受影響。
+  - 正式站還在 SiteGround，使用者看不到這個問題。
+- 這是一次性的：成交紀錄已經在 Worker 裡，切換當天再搬只會補新的幾筆。成交、會員、統計都不會整批重寫。
+- 平常的讀寫量估計和調整：
+  - 寫入：每天約 2～3 萬列，在 10 萬內。主要是查價快取約 3,000 次（SiteGround 一天留下的快取檔約 3,100 個）、新成交約 3,300 筆，以及它們的清理。
+  - 中韓對照、熱門搜尋改存成一列。原本 Durable Object 每次醒來要讀約 6,000 列，現在只讀 1 列，學到新的也只寫 1 列。
+  - 今天以前的成交，整天快取成一列。每日動態每 10 分鐘重算時，從讀約 2.6 萬列降到約 3,000 列。
+  - 寫入失敗時（額度用完）不擋讀取，查價照樣能用。價格提醒的設定沒存進去，就回 503，不會騙會員「已存好」。
+  - 瀏覽統計的清理改成一天一次。
 
-### 要總主控決定的一件事：排程上線的心得
-- 現在 GitHub 每天台灣 00:10 會重新建置一次，日期設在未來的心得到那天會自動上線。改成手動部署後，這個功能就沒了。目前沒有排在未來的心得。
-- 推薦做法：在這台電腦的「工作排程器」加一個每天 00:10 執行 `node worker/scripts/deploy.mjs` 的工作。電腦沒開的話，下次開機補跑。
-- 這是固定的系統設定，要使用者同意才加。
+### 排程上線的心得（總主控 12/13：用 Worker 處理，不動工作排程器）
+- 部署時（`deploy.mjs` 的第 3 步 `worker/scripts/schedule-variants.mjs`），把「之後網站內容會變的日期」各預先建置一份，存在 `dist/__v/<日期>/`，只存跟今天不同的頁面。這些日期是日期排在未來的心得，和置頂到期的隔天。
+- Worker 依台灣今天的日期，回「日期不晚於今天」的最新那份。所以心得到那天台灣 00:00 就出現，比原本的 00:10 還早。
+- `/__v/` 不能直接看：未來的心得在那天之前，網址打得出來也是 404。
+- 最多預先建 12 個日期，更後面的下次部署再建。
+- 本機測試 `sh worker/test/schedule-test.sh` 14/14 通過。測法是假裝昨天部署，一篇排今天、一篇排明天：今天那篇在列表、sitemap 和文章頁都出現，明天那篇都沒有。
+- 頁面因此改成先經過 Worker，每次瀏覽頁面算 1 次 Worker 請求（免費每天 10 萬次）。帶雜湊的 CSS／JS、圖示、怪物圖、心得圖片、資料檔照舊直接給，不算次數。
+- 同時補上 SiteGround `.htaccess` 的兩個轉址：http → https、www → 不帶 www。
+
+### S5 切換當天清單（切換用的改動在本機分支 `cf-cutover`，commit `dd83304`，還沒合併）
+1. 使用者再下載一次 `cache.zip`，然後：
+   - `node worker/scripts/import-sg.mjs <解壓後的 cache>`：只會補新的成交，會員、統計、對照照新的覆蓋。
+   - `node worker/scripts/import-sg.mjs --admin-key <同一個資料夾>`
+2. 【菲律賓】分部刪掉 starcg.online、www 指向 SiteGround 的 A／CNAME 記錄。MX、SPF、DKIM、DMARC、google-site-verification 不能動。
+3. 合併 `cf-cutover`，執行 `node worker/scripts/deploy.mjs`。這次部署會：
+   - 讓 Cloudflare 自動建 starcg.online、www 的記錄，指到 Worker。
+   - 打開價格提醒（`ALERTS_ENABLED = "1"`）。
+   - 把 SiteGround 部署流程移到 `.github/workflows-archive/`，不再執行但留作備份；`market-names.yml` 不再觸發部署。
+4. 使用者在 SiteGround 關掉 Cron Jobs。
+5. 檢查：首頁、查價、韓文站、價格提醒站長頁、`/api/status.php`、http 和 www 轉址。
+6. 執行 `node worker/scripts/import-sg.mjs --remove`，刪掉搬資料金鑰；刪掉 `cache.zip` 和解壓的資料夾。
+7. 推上 GitHub：要總主控同意才 push。
+8. 這一天別再做大量寫入。切換當天的補搬很小，沒問題。
 
 ## 一、盤點
 
