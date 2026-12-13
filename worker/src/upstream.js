@@ -584,7 +584,18 @@ export class Upstream extends DurableObject {
         return Response.json({ ok: true, dict: { ids: this.dict.ids.size, ko: this.dict.ko.size, zh: this.dict.zh.size }, hot: this.hot.size,
           records: { from: rc.a, to: rc.b, maxId: rc.m, lastId: toInt(JSON.parse(this.kvGet('records-state') || '{}').lastId) },
           members: { n: ms.length, bound: ms.filter(m => m.token).length, enabled: ms.filter(m => m.enabled && m.token && !m.revoked).length,
-            discord: ms.filter(m => m.discord).length, email: ms.filter(m => m.email).length },
+            discord: ms.filter(m => m.discord).length, email: ms.filter(m => m.email).length,
+            // 通知管道組合與發送紀錄，只有數字和日期（每個商品＋條件只留最後一次發送的時間，沒記走哪個管道）
+            channels: { emailOnly: ms.filter(m => m.email && !m.discord).length, discordOnly: ms.filter(m => m.discord && !m.email).length,
+              both: ms.filter(m => m.email && m.discord).length, none: ms.filter(m => !m.email && !m.discord).length },
+            sends: (() => {
+              const t30 = now() - 30 * 86400, all = [];
+              for (const m of ms) for (const v of Object.values(isObj(m.sent) ? m.sent : {})) if (isObj(v) && toInt(v.at) > 0) all.push({ at: toInt(v.at), e: !!m.email, d: !!m.discord });
+              const r = all.filter(x => x.at >= t30), day = t => twDay(t);
+              return { kept: all.length, latest: all.length ? day(Math.max(...all.map(x => x.at))) : null, earliest: all.length ? day(Math.min(...all.map(x => x.at))) : null,
+                last30: r.length, last30Email: r.filter(x => x.e).length, last30Discord: r.filter(x => x.d).length,
+                last30Days: [...new Set(r.map(x => day(x.at)))].sort(), membersWithSends: ms.filter(m => isObj(m.sent) && Object.keys(m.sent).length).length };
+            })() },
           learn: Object.keys(JSON.parse(this.kvGet('learn-state') || '{"tried":{}}').tried ?? {}).length });
       }
     }
