@@ -135,7 +135,16 @@ PHP 版（`php -S` 跑原本的 `dist/api`）和 Worker 版（`wrangler dev`）�
   - 搬完執行 `--remove` 刪掉。
   - 本機假資料測試 10/10 通過：各 API 看得到搬來的資料，再搬一次不會重複，金鑰錯會回 404。
   - `IMPORT_KEY` 已設到 workers.dev。
-- **還要使用者做一件事**：從 SiteGround File Manager 下載 `cache` 資料夾（步驟在共用筆記 `starcg-sg-download-steps.md`）。試搬一次，切換當天再一次。
+- **試搬完成（12/13）**：總主控從 SiteGround File Manager 下載了 `cache.zip`（3,216 個檔），搬進 workers.dev。只印數量，搬完已刪掉 zip 和解壓的資料夾。
+  - 中韓對照：zh 2,060 筆，SiteGround 的 `/api/dict.php` 是 2,059 筆，多的 1 筆是 Worker 自己學到的。讀進來時剔除了學錯的對照，規則和 PHP 一樣。
+  - 學韓文紀錄 733 個、熱門搜尋 234 個。
+  - 成交紀錄 260,700 筆，涵蓋 61 天（10/14～12/13）。12/12 的每日動態和 SiteGround 逐項一樣：成交 3,343 筆，金額、熱門、漲跌都相同。
+  - 搬完之後的排程照常寫入新成交。
+  - 價格提醒會員 9 位：6 位已綁裝置、5 位啟用中；5 位填了 Email、5 位填了 Discord。
+  - 瀏覽統計：總瀏覽 46,571、訪客 1,773，共 59 天。
+  - 站長金鑰已從 `admin.key` 設成 secret，沒有顯示。用它登入站長功能回 200、會員 9 位；用錯的金鑰回 wrong key。
+- **有 5 位會員用 Email**：切換前要接 Resend。使用者要註冊 Resend 免費帳號，自己執行 `wrangler secret put RESEND_API_KEY`；【菲律賓】分部要在 starcg.online 的 DNS 加 Resend 的 SPF、DKIM。沒接的話，這 5 位只收得到 Discord（有填的話）。
+- 切換當天要再下載一次 `cache.zip`，做正式搬移，步驟一樣。
 - **SiteGround 的 GitHub Actions**：切換當天才停用（見下面 S5 清單），現在不動，SiteGround 照常部署。
 
 ### S5 切換當天清單（草稿）
