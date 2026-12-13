@@ -1,0 +1,270 @@
+# starcg.online 搬家計畫：SiteGround → Cloudflare
+
+撰寫：2026-12-11（第一階段：只盤點、只計畫。沒有改原始碼，沒有 push、部署，也沒有動 DNS）
+期限：SiteGround GrowBig 在 2027-01-01 到期，不續約。目標是 **12/22 切換，12/28 前完成**。
+
+---
+
+## 結論
+
+**推薦：整站搬到 Cloudflare 免費方案。** 靜態頁面和 API 放在同一個 Worker（Worker 自帶靜態檔），PHP 後端改寫成 JavaScript。限流和各種狀態交給 Durable Objects，成交紀錄和統計用 D1，排程用 Cron Triggers。
+
+- **費用**：預估流量在免費額度內，不需要任何固定支出。只有寄 Email 提醒要另外接一個免費寄信服務（Resend 免費方案）。
+- **工作量**：約 **5 個長工作階段**，另外留 1 個當緩衝。
+- **最大風險**：官方市場 member.starcg.net 和攻略網 guide.starcg.net **本身就在 Cloudflare 後面**。Worker 去抓它們時，對方看到的是 Cloudflare 的來源，不是 SiteGround 的固定 IP。這樣會不會被擋、限流算法會不會變，**只能實測**。所以第二階段第一步是在 workers.dev 上放一個測試 Worker（不碰 DNS）。測試沒過的話，**12/13 前改走備案**：換一家便宜的 PHP 主機，程式幾乎不用改（見第五節）。
+
+---
+
+## S1 實測結果（2026-12-13）：通過，繼續走 Cloudflare
+
+在 workers.dev 上放了一個測試 Worker（`starcg-s1-probe`，測完已刪除，沒碰 starcg.online 的 zone 和 DNS），隔幾分鐘共跑 3 輪：
+
+| 來源 | 結果 |
+|---|---|
+| 官方市場 `market.php`（中文、`lang=ko`） | 3 輪都是 200，回 JSON，格式和現在一樣 |
+| 官方成交 `marketrecord.php` | 3 輪都是 200 |
+| 官方道具圖 `metamo/item/*.gif` → `metamo/png/*.png` | gif 是 404、png 是 200，和 PHP 版的後備順序一樣 |
+| 攻略網 `data/pets.json` | 200，571 筆 |
+| 攻略網寵物圖 `pet/*.gif` | 200 |
+| 匯率 open.er-api.com | 200 |
+| 連抓 5 頁（間隔 0.6 秒）＋同時 2 條連線 | 第 1、3 輪全部 200。第 2 輪（距第 1 輪不到 1 分鐘）有 3 頁回官方自己的 `503 service_busy, retry_after 2`；第 3 輪照官方建議等 2 秒再試，全部成功 |
+
+- **沒有被 Cloudflare 擋**：每個回應都沒有 `cf-mitigated`，也沒有驗證頁。遇到的 503 是官方程式自己的忙碌回應，和 SiteGround 上現在每小時約 60 次 429/503 是同一回事，PHP 版的「等一下、改 1 條連線重試」照搬就行。
+- **CPU 證實要放進 Durable Object**：一次呼叫裡解析約 1.2 MB 的 JSON，實測 CPU 34 毫秒，超過免費 Worker 的 10 毫秒（這次沒被中斷，但不能依賴）。照原計畫，抓取和解析放在 DO 裡。
+- 測試是從這台電腦連過去的，分配到的是美國 SJC 節點。台灣、韓國玩家通常會分到亞洲節點。DO 建立時要加 `locationHint: "apac"`，讓它住在亞洲。
+- 部署用這台電腦上已登入的 wrangler（帳號 aajiace2）。GitHub Actions 自動部署要另外建 API Token，在 S4 才需要。
+
+## S2 結果（2026-12-13）：市場核心六支 API 改寫完成
+
+- 程式在 `worker/`（分支 `cf-worker`，只在本機，沒有 push）。已部署到 **https://starcg.tseklegit.workers.dev**（只用 workers.dev，沒碰 starcg.online 的 DNS）。
+- 改寫範圍：`market`、`batch`、`history`、`hot`、`dict`、`status` 六支，網址照舊（`/api/*.php`），前端不用改；`_lib.php` 的限流、名額、節奏、冷卻、快取、同查詢合併，`_market.php` 的抓取、整理、韓文配對、中韓對照學習，全部搬進「官方連線」Durable Object（`worker/src/upstream.js`）。
+- 靜態網頁一起部署，`.htaccess` 的安全標頭與快取規則改成 `_headers`；`api/`、`cron/`、`cache/` 不上傳，`/api/_*.php`、`config*.php` 回 403。
+
+### 逐欄比對（`worker/test/compare.mjs`，用 `sh worker/test/run-compare.sh` 重跑）
+
+PHP 版（`php -S` 跑原本的 `dist/api`）和 Worker 版（`wrangler dev`）接同一個測試上游：14 頁錄下來的真官方回應（含 12 月新格式的 stats、Tribe、MasterLv）＋ `tools/mock` 假官方 API。同一串查詢輪流打兩邊，比 HTTP 狀態、Content-Type、Cache-Control 和 JSON 每一個欄位（只略過 fetchedAt、tookMs、age、now、ago 這些每次都不一樣的時間）。
+
+| API | 情境 | 比對欄位 | 不同 | 說明 |
+|---|---|---|---|---|
+| market | 18 | 10,216 | 1 | 冷卻剩餘秒數 8 vs 10：兩邊被限流的時間差 2 秒，計時不同不是邏輯不同 |
+| history | 9 | 5,125 | 0 | |
+| batch | 8 | 1,381 | 0 | |
+| hot | 2 | 26 | 6 | 兩個關鍵字分數相同（都被搜 1 次），誰先誰後看兩邊記錄時是不是落在同一秒；重跑時方向會反過來 |
+| dict | 1 | 231 | 1 | **PHP 版的 bug，Worker 不照抄**：PHP 一批查價中，後面的名稱寫回對照檔時會用請求開始時的舊值蓋掉前一個名稱剛學到的（`$d + $cur` 舊值優先）。Worker 保留新學到的 |
+| status | 2 | 81 | 0 | |
+
+情境包含：一般、完整名稱、全形括號、寵物、寵物全攤位瀏覽、韓文站（中韓配對）、韓文關鍵字、快取第二次、fresh=1、官方第 2 頁壞掉、官方整個壞掉、官方一直回 503 忙碌、官方回 429 要等 10 秒（全站冷卻）、冷卻中查別的、參數亂填、超過 30 個名稱、ETag 304。
+
+### workers.dev 實測（真官方資料，和現在的 SiteGround 同時查）
+
+| 查詢 | Worker | SiteGround |
+|---|---|---|
+| 水晶 | 14/14 頁、546 個道具、29 秒 | 14/14 頁、550 個道具、25 秒 |
+| 寵物全攤位瀏覽 | 37 頁中抓到 27 頁（官方限流）、38 秒 | 37 頁中抓到 26 頁、38 秒 |
+| 水晶（韓文站） | 14/14 頁，但只有 41 個道具對得到中文名 | 549 個 |
+| 成交紀錄 3 頁 | 150 筆、2 秒 | 150 筆、5 秒 |
+| 批次 5 個名稱 | 全部成功、18 秒 | — |
+
+- 韓文站差很多是因為 **Worker 的中韓對照是空的**：SiteGround 已經學了好幾個月，Worker 第一次查要把 14 頁中文版再抓一次才配得到，40 秒時限內抓不完。S4 把伺服器上的 `cache/dict/ko.json` 搬過來就會一樣。
+- CPU：Worker 每次 0～5 毫秒（免費上限 10 毫秒）。抓取和解析在 Durable Object 裡，最多 80 毫秒（上限 30 秒）。
+
+### 還沒做（S3、S4）
+每日市場動態、收成交、學韓文、寵物圖鑑、寵物圖、道具圖、匯率、瀏覽統計、價格提醒、排程、搬資料、GitHub 自動部署。workers.dev 上這些網址目前回 404，前端會隱藏對應區塊。
+
+---
+
+## 一、盤點
+
+### 1-1 後端 API（`static/api/` 21 支 PHP，`dist/api/` 是建置時複製的同一份；連同 `cron/` 共約 2,100 行）
+
+| 檔案 | 用途 | 依賴的外部來源 | 伺服器上的狀態 | 改寫難度 |
+|---|---|---|---|---|
+| `_lib.php`（306 行） | 共用：JSON 輸出與 ETag、名稱正規化、檔案快取、**檔案鎖**、每 IP 限流、全站每分鐘頁數預算、**全站 2 條連線名額＋0.6 秒節奏**、curl 並行、熱門搜尋 | — | `cache/rl/`、`budget.json`、`pace.json`、`slots/*.lock`、`hot.json` | 中：檔案鎖要改成 Durable Object（單執行緒，正好取代鎖） |
+| `_market.php`（492 行） | 抓官方市場與成交紀錄、整理成精簡格式、韓文版配對中文名、學習中韓對照、冷卻、失敗紀錄、`cached_get`（同查詢合併、舊資料備援） | member.starcg.net `market.php`、`marketrecord.php` | `cache/market/`、`cache/history/`、`cache/dict/ko.json`、`upstream-cooldown.json`、`upstream-log.json` | **高**：核心邏輯，要逐行對照 |
+| `market.php` | 查價（含寵物全攤位瀏覽，最多 30 頁） | 同上 | 快取 | 低（包一層） |
+| `batch.php` | 批次查價，一次最多 30 個名稱 × 5 頁 | 同上 | 快取 | 中：免費版每次呼叫最多 50 個子請求，要拆批 |
+| `history.php` | 單品成交紀錄（最多 10 頁） | 同上 | 快取 | 低 |
+| `hot.php` | 熱門搜尋 | — | `hot.json` | 低 |
+| `dict.php` | 中→韓道具名對照（韓文站用） | — | `cache/dict/ko.json` | 低 |
+| `status.php` | 最近一小時抓官方失敗統計 | — | `upstream-log.json` | 低 |
+| `_records.php`、`daily.php` | 每 10 分鐘收全市場最新成交，依台灣日期存成 ndjson（保留 120 天）；每日市場動態（熱門、漲跌） | marketrecord.php | `cache/records/*.ndjson`、`state.json` | 中：改存 D1 |
+| `_learn.php` | 主動學韓文名：拿名錄裡缺韓文的名稱去查官方韓文成交紀錄 | marketrecord.php（lang=ko） | `cache/dict/learn.json` | 低 |
+| `_pets.php`、`pets.php` | 寵物圖鑑：每天從攻略網同步 pets.json（驗證筆數，至少 100 筆、不少於原本 8 成才覆寫） | guide.starcg.net `/data/pets.json` | `data/pets.json`（伺服器上的比倉庫新）、`pets-sync.json` | 低 |
+| `petimg.php` | `/img/pets/{id}.gif` 不存在時從攻略網抓一次並存檔（只限圖鑑裡有的編號） | guide.starcg.net `/pet/{id}.gif` | `img/pets/`（約 563 張） | 低：改成 Worker 代理＋邊緣快取，或建置時預先下載 |
+| `itemimg.php` | `/img/items/{id}.gif` 同上，來源是官方市場道具圖；與查價共用 2 條連線名額 | member.starcg.net `/metamo/item/`、`/metamo/png/` | `img/items/`（數量要到伺服器上看）、`cache/img404/` | 中 |
+| `fx.php` | 台幣匯率（12 小時更新，有內建備援值） | open.er-api.com（**不在** Cloudflare 後面） | `cache/fx/` | 低 |
+| `stats.php` | 瀏覽／在線人數（每頁 1 次，加上每 60 秒心跳）；**也兼做「網站自帶排程」**：有人瀏覽時，每 10 分鐘在回應後順便跑收成交、價格提醒、學韓文 | — | `cache/stats/stats.json`（總瀏覽 45,335、訪客 1,743） | 中：排程部分改用 Cron Trigger |
+| `_alerts.php`、`alerts.php`、`_alert_codes.php` | 價格提醒會員：開通碼、綁裝置、設定最多 3 個商品、通知（Discord Webhook／**PHP `mail()` 寄信**）、站長管理（建碼、解綁、停用、清 Email） | Discord API、主機的 mail() | `cache/alerts/members.json`（含**裝置／token 雜湊、Discord Webhook 網址、Email**）、`admin.key`、`rl-*.json` | 中：Email 要換寄信服務 |
+| `config.php` | 所有參數（來源網址、TTL、限流數值） | — | `config.local.php`（伺服器上，**內容不明**） | 低 |
+
+### 1-2 伺服器排程（`cron/`，README 第 28–31 行）
+
+| 排程 | 現況 | 做什麼 | Cloudflare 對應 |
+|---|---|---|---|
+| `sync-pets.php` | 每天 05:10（另外每次部署也跑一次） | 同步圖鑑、補抓缺的寵物圖（一次最多 300 張） | 每日 Cron Trigger |
+| `ingest.php` | 每 10 分鐘 | 收集成交紀錄（最多 20 頁），**順便跑價格提醒** | 每 10 分鐘 Cron Trigger（收成交＋價格提醒＋學韓文 4 個） |
+| `warm.php` | 每 5 分鐘（選用） | 預熱前 8 名熱門搜尋 | 併入每 10 分鐘那支，或直接取消（Cron 名額有限） |
+| `alerts.php` | 手動或備用 | 價格提醒 | 併入每 10 分鐘 |
+| `cleanup.php` | 部署後 | 清過期快取檔（避免 inode 爆掉） | **不需要**（邊緣快取會自己過期；D1 的舊成交紀錄在每日 Cron 裡刪） |
+| `pets-status.php`、`learn-ko.php` | 手動 | 查狀態、手動補學 | 改成站長用的 API 或 wrangler 指令 |
+
+另外 `stats.php` 的「網站自帶排程」等於第二套排程。改成 Cron Trigger 之後就拿掉，免得跑兩次。
+
+### 1-3 伺服器端資料（不在倉庫裡，只有 SiteGround 上有）
+
+| 位置 | 內容 | 要不要搬 | 搬去哪 |
+|---|---|---|---|
+| `data/pets.json` | 每天從攻略網同步的圖鑑 | 不用搬，切換後重抓一次 | KV 或 D1（一份 JSON） |
+| `cache/records/*.ndjson` | 近 120 天全市場成交（每日市場動態用） | **要搬**（不搬的話「漲跌」要等 7 天才有比較基準） | D1 `records` 表 |
+| `cache/dict/ko.json`、`learn.json` | 自動學到的中韓道具名對照 | **要搬**（韓文站搜尋靠它） | Durable Object 的 SQLite 或 D1 |
+| `cache/alerts/members.json` | 價格提醒會員資料 | **一定要搬**（含個資與 Webhook） | D1 `members` 表（雜湊算法照舊，會員不必重新開通） |
+| `cache/alerts/admin.key` | 站長金鑰（部署時由 GitHub Secret 寫入） | 不用搬檔案，改成 Worker secret | Worker secret `ALERT_ADMIN_KEY` |
+| `cache/stats/stats.json` | 累計瀏覽、訪客、每日數字 | 要搬總數（不然首頁計數歸零） | D1 |
+| `cache/hot.json` | 熱門搜尋 | 可搬（不搬的話幾小時就會重新累積） | D1 |
+| `cache/market/`、`history/`、`daily/`、`fx/`、`rl/`、`slots/`、`pace.json`、`budget.json` | 短期快取與計數 | 不搬 | — |
+| `img/pets/` | 寵物圖 | 不搬（建置時從攻略網重抓，或由 Worker 代理） | 靜態檔或邊緣快取 |
+| `img/items/` | 道具圖（累積下來的） | 可選：打包成靜態檔，少打幾次官方 | 靜態檔或邊緣快取 |
+| `api/config.local.php` | 本機覆寫設定，**正式機上有沒有、裡面有什麼不知道** | 先只看「有哪些鍵名」（不印值） | 有密鑰就改成 Worker secret |
+
+### 1-4 部署
+
+- `deploy.yml`：推 main（加上每天台灣 00:10 定時，讓排好日期的心得上線）→ 單元測試 → `build.mjs` → SSH 連線 → rsync `dist/` 到 `public_html`（排除 cache、img/pets、img/items、config.local.php、data/pets.json）→ 寫入站長金鑰 → 在伺服器上跑圖鑑同步、清快取 → 上線檢查。用到的 Secrets：`SG_HOST/USER/PORT/KEY/PASS/PATH`、`ALERT_ADMIN_KEY`；Variables：贊助、影片網址、Google／Naver 驗證碼。
+- `market-names.yml`：每週一 03:00 在 GitHub 的機器上抓官方市場名稱，有變就 commit 並觸發 deploy。**不經過 SiteGround，搬家後照用**，只要 deploy.yml 換成新的部署方式。
+- 靜態網站本身：`dist/` 約 1,543 個檔案、131 MB（大多是 `posts/` 的 jpg 和 webp），沒有單一檔案超過 20 MB。
+- `.htaccess` 做的事：強制 HTTPS、去掉 www、`/index.html` 轉成 `/`、圖片不存在時交給 PHP、gzip、安全標頭、快取標頭、擋 `.prev/.lock/.md` 等檔案。在 Cloudflare 上分別改成 `_headers`、Worker 路由、Cloudflare 本身的 HTTPS 與壓縮、www 轉址規則（DNS 那一側，由【菲律賓】分部處理）。
+
+### 1-5 外部來源
+
+| 來源 | 用途 | 位置 | 對 Cloudflare 的風險 |
+|---|---|---|---|
+| member.starcg.net（`market.php`、`marketrecord.php`、`metamo/` 圖） | 市場、成交、道具圖 | **Cloudflare 後面**（2026-12-11 查：`Server: cloudflare`） | **最大的未知數**：①官方對同一 IP 限 2 條連線、每秒 1～2 次，被擋回 429/503（現在 SiteGround 上一小時就有約 60 次 429）。從 Worker 送出時，對方看到的來源 IP 是 Cloudflare 的，和其他 Worker 共用，限流可能更鬆也可能更嚴；②對方如果開了 Cloudflare 的機器人防護，Worker 送的請求可能被擋或要求驗證。**只能實測。** |
+| guide.starcg.net（`data/pets.json`、`pet/{id}.gif`） | 圖鑑、寵物圖 | **Cloudflare 後面** | 同上，但一天只抓一次，風險較小。真的被擋的話，可以改成 GitHub Actions 每天抓、建置時打包進網站 |
+| open.er-api.com | 匯率 | 一般主機（nginx） | 低。被擋也有內建備援匯率 |
+| Discord Webhook | 價格提醒通知 | — | 低 |
+| 主機 `mail()` | 價格提醒 Email | SiteGround | **Workers 沒有 mail()**，要換寄信服務 |
+
+---
+
+## 二、推薦架構（Cloudflare 免費方案）
+
+```
+starcg.online ──► 一個 Worker（附靜態檔）
+                   ├─ 靜態頁面、posts 圖片、assets：直接當靜態檔送出（不跑程式、不算請求額度）
+                   ├─ /api/*.php（網址不變，前端不用改）：Worker 程式
+                   │     ├─ 先查邊緣快取（Cache API）
+                   │     └─ 沒有快取 → 「官方連線」Durable Object（全站唯一一個）
+                   │           • 2 條連線名額、0.6 秒節奏、冷卻、每分鐘頁數預算、每 IP 限流（記在記憶體）
+                   │           • 抓取、解析、整理（DO 每次請求的 CPU 上限是 30 秒，不受 Worker 10 毫秒限制）
+                   │           • 同一查詢合併成一次抓取；舊資料備援存在 DO 的 SQLite
+                   ├─ /img/pets/*.gif：建置時預先下載成靜態檔（約 563 張），缺的由 Worker 代理＋邊緣快取
+                   ├─ /img/items/*.gif：Worker 代理＋邊緣快取 30 天（照樣受全站名額限制）
+                   └─ D1：records（成交）、members（價格提醒）、stats、hot、dict
+Cron Triggers：每 10 分鐘（收成交＋價格提醒＋學韓文）、每天一次（圖鑑同步＋刪 120 天前的成交）
+```
+
+- 為什麼不分成「Pages 放靜態＋另一個 Worker 放 API」：Worker 自帶靜態檔同樣免費、同一個網域、一次部署，不用處理兩個專案的路由。用 Pages 也可以，工作量差不多。
+- KV 免費版每天只能寫 1,000 次，不拿來放快取。只拿來放一天更新一次的圖鑑，或者乾脆不用。
+
+### 2-1 免費額度夠不夠（數字是 2026-12-11 從 Cloudflare 官方文件讀到的）
+
+| 項目 | 免費上限 | 我們的估計 | 判斷 |
+|---|---|---|---|
+| Worker 請求 | 10 萬／天（UTC 午夜重置） | 每天約 600 次瀏覽（線上統計：昨天 609、今天到目前 309）× 每次 10～25 個 API 請求（心跳 60 秒一次、查價、道具圖）≈ 0.6～1.5 萬 | 夠，餘裕 6 倍以上。靜態檔不算 |
+| Worker 每次請求的 CPU | **10 毫秒** | 解析 15 頁官方 JSON 可能超過 | **重活放進 Durable Object**（每次 30 秒）。Worker 只查快取、轉送 |
+| Worker 每次呼叫的子請求 | **50 個** | 寵物瀏覽 30 頁 × 韓文再抓一次 = 60；批次 30 名稱 × 5 頁 = 150 | 要拆：批次改成每個名稱一次 DO 呼叫，寵物瀏覽分段抓 |
+| Durable Objects | 只有 SQLite 版；10 萬請求／天、13,000 GB-秒／天 | 只開 1 個常駐的「官方連線」DO，一整天都醒著約 10,800 GB-秒 | 夠，但**統計／心跳不能放 DO**（會讓它整天醒著），改放 D1 |
+| D1 | 讀 500 萬列／天、寫 10 萬列／天、單一資料庫 500 MB | 成交每天數千筆＋心跳與瀏覽約 1 萬筆寫入；120 天成交估計 100 MB 以內 | 夠（實際筆數搬資料時再確認） |
+| Cron Triggers | 每個帳號 **5 個** | 用 2 個 | 夠。要和同一個 Cloudflare 帳號裡【菲律賓】分部的站一起算 |
+| 靜態檔 | 每個網站 2 萬個檔、單檔 25 MiB | 約 1,550 個＋寵物圖 563 個 | 夠 |
+| Cron 執行時間 | 牆鐘 15 分鐘 | 收成交最多 20 頁 | 夠 |
+
+**超出免費額度時的唯一付費選項**：Workers Paid，官方文件寫「每個帳號每月最低 5 美元」（2026-12-11 讀到）。它的 CPU、子請求、寄信限制都比較寬。**這是固定支出，要先問使用者**；計畫裡預設不用。
+
+### 2-2 Email 提醒
+
+- Cloudflare 自己的寄信功能，免費版**只能寄到事先驗證過的信箱**；要寄給任意會員必須升級 Workers Paid（官方文件 2026-12-11）。
+- 推薦 **Resend 免費方案**：每天 100 封、每月 3,000 封，可以寄給任何地址（官網 2026-12-11）。需要使用者註冊帳號，並在 starcg.online 的 DNS 加 SPF／DKIM 記錄（由【菲律賓】分部加）。
+- **先看 `members.json` 裡有幾位會員填了 Email**（只數人數，不印內容）。0 位的話就不接寄信服務，只留 Discord，也省掉使用者的一件事。
+
+### 2-3 密鑰怎麼搬（不印出、不寫進檔案、不出現在對話裡）
+
+| 密鑰 | 現在放哪 | 搬到哪 | 怎麼搬 |
+|---|---|---|---|
+| 站長金鑰 `ALERT_ADMIN_KEY` | GitHub Secret，部署時寫成伺服器上的 `admin.key` | **Worker secret** `ALERT_ADMIN_KEY` | 部署流程用 `wrangler secret put` 從 GitHub Secret 經標準輸入灌進去，紀錄裡只會出現「已更新」。值不變，站長照舊登入 |
+| 開通碼 | 原碼**哪裡都沒存**。倉庫裡 `_alert_codes.php` 只有 SHA-256 雜湊（倉庫本來就公開） | 照樣把雜湊打包進 Worker | 雜湊算法（`sha256('sc-alert|'+…)`）在 Worker 裡用 WebCrypto 算出一模一樣的結果；`tools/alert-code.py` 改成輸出 JSON |
+| 會員資料（裝置雜湊、token 雜湊、Discord Webhook、Email） | 伺服器 `cache/alerts/members.json` | D1 `members` 表 | 寫一個**一次性的 GitHub Actions 工作**：用現有的 `SG_*` SSH 金鑰讀檔，直接 `wrangler d1 execute` 匯入，不印內容，跑完刪掉暫存檔。雜湊不變，**會員不必重新開通** |
+| `config.local.php` | 伺服器上（內容不明） | 有密鑰的話改成 Worker secret | 同一個一次性工作只印「鍵名」，不印值 |
+| 統計的鹽值 `stats_salt` | 預設 `sc`（除非 config.local.php 改過） | Worker 環境變數 | 照用原值，訪客代碼才接得上 |
+| Resend API key（若需要） | — | Worker secret `RESEND_API_KEY` | 使用者自己貼到 GitHub Secret，部署流程灌進 Worker |
+| Cloudflare API Token、帳號 ID | — | GitHub Secret `CLOUDFLARE_API_TOKEN`、`CLOUDFLARE_ACCOUNT_ID` | 使用者在 Cloudflare 建好後，自己貼到 GitHub Secret |
+| `SG_*` | GitHub Secret | 搬資料、最後備份要用 | 12/31 主機到期後刪掉 |
+
+---
+
+## 三、工作量
+
+| 工作階段 | 內容 | 完成的樣子 |
+|---|---|---|
+| **S1 探路＋骨架** | ①測試 Worker 放在 workers.dev（不碰 DNS）：從 Cloudflare 抓官方市場 1 頁、成交 1 頁、道具圖、攻略網 pets.json 和寵物圖、匯率，記錄回應碼與是否被擋，**決定走不走這條路**；②Worker 專案骨架：wrangler 設定、靜態檔、`_headers`、`/api/*.php` 路由、json_out 與 ETag、名稱正規化（JS 的 NFKC） | 測試報告＋能在本機跑的骨架 |
+| **S2 市場核心** | 「官方連線」DO（名額、節奏、冷卻、預算、每 IP 限流、失敗紀錄）、market／history 抓取與整理、韓文配對與中韓對照學習、cached_get（合併、舊資料備援）；market、batch、history、hot、dict、status 六支。用 `tools/mock/` 的假官方 API，讓 PHP 版和 Worker 版跑同樣的查詢，逐欄比對 JSON | 六支 API 輸出和 PHP 版一致 |
+| **S3 排程與周邊** | D1 結構；收成交＋每日動態；學韓文；圖鑑同步；寵物圖、道具圖；匯率；統計（D1）；兩個 Cron Trigger | 每日動態、圖鑑、圖片、匯率、首頁計數正常 |
+| **S4 價格提醒＋搬資料＋部署** | alerts 全部動作（開通、me、save、test、站長 5 個動作）、Discord／Resend；一次性搬資料工作（members、records、dict、stats、hot、img/items）；新的 deploy.yml（測試 → 建置 → `wrangler deploy` → 灌 secret），每天 00:10 的定時建置照留 | 在 workers.dev 上整站可用、資料是 SiteGround 的副本 |
+| **S5 並行比對＋切換** | workers.dev 和 SiteGround 用同一批查詢對照；跑 `tests/` 裡的 e2e、SEO、手機寬度檢查；切換當天做最後一次資料同步並停掉 SiteGround 排程，綁上 starcg.online；觀察 | 正式網域走 Cloudflare |
+| 緩衝 | 修 S5 發現的問題 | — |
+
+**合計約 5 個長工作階段＋1 個緩衝。** 最花時間的是 S2（`_market.php` 的翻頁去重、韓文配對、限流細節都要一模一樣）。
+
+---
+
+## 四、時程（12/28 前完成切換）
+
+| 日期 | 做什麼 | 誰 |
+|---|---|---|
+| 12/11（五） | 本計畫 | Claude |
+| 12/12（六） | 使用者：建 Cloudflare API Token 貼到 GitHub Secret → **S1**。傍晚決定：走 Cloudflare，還是改走備案 | 使用者＋Claude |
+| 12/13–14 | **S2** 市場核心（決定走備案的話，這兩天改成換主機，見第五節） | Claude |
+| 12/15–16 | **S3** 排程與周邊 | Claude |
+| 12/17–18 | **S4** 價格提醒、搬資料工作、新部署流程；workers.dev 上整站可用 | Claude |
+| 12/19–20 | **S5 前半**：並行比對、修正。使用者照【菲律賓】分部的指示到 Namecheap 改 nameserver（zone 照抄、還是指向 SiteGround，網站不受影響） | Claude＋使用者 |
+| 12/21（日） | 彩排：搬資料工作完整跑一次，核對筆數 | Claude |
+| **12/22（二）** | **切換**：①最後一次同步資料 → ②使用者在 SiteGround 停掉 Cron Jobs（避免兩邊重複發價格提醒）→ ③Worker 綁上 starcg.online（會改到 DNS 記錄，和總主控／【菲律賓】分部約好時間）→ ④上線檢查 | Claude＋使用者＋【菲律賓】 |
+| 12/23–27 | 觀察 429 次數、額度用量、價格提醒是否準時；有問題就修 | Claude |
+| 12/28（一） | 確認完成。停用 deploy.yml 裡的 SiteGround 部分，下載 SiteGround 全站最後備份 | Claude＋使用者 |
+| 12/31 前 | 確認備份完整，刪除 `SG_*` Secrets | 使用者 |
+
+切換前 SiteGround 一直是正式站，任何一天出問題都可以延後切換，不影響使用者，最晚可以延到 12/30。
+
+---
+
+## 五、備案：Worker 測試沒過時，改用便宜的 PHP 主機
+
+條件：程式完全不用改，只把 deploy.yml 的 `SG_*` 換成新主機的 SSH 資料，把 cache、alerts、records 等資料複製過去。需要 **PHP 8.1 以上（含 curl、intl）、SSH＋rsync、Cron、可寫入的資料夾**。
+
+| 選項 | 說明 | 價格 |
+|---|---|---|
+| ① 有 SSH 與 Cron 的共享 PHP 主機（例如 Hostinger 這一類） | 和現在最像，改動最少 | **要查價**（要比較首年和續約價，續約常常比較貴） |
+| ② 小型 VPS（例如 Hetzner、Vultr） | 自己裝 PHP、Nginx、SSL，要自己維護 | **要查價** |
+| ③ Oracle Cloud 免費 VM | 號稱永久免費，但要用信用卡驗證，帳號有被回收的風險，也要自己維護 | **要查證現行條款** |
+
+真的要走備案時，推薦 ①。這是**固定支出，要先問使用者**。也可以混合：靜態頁面照樣放 Cloudflare，PHP 主機只跑 `/api/`，但多一層設定，除非主機流量受限，否則不建議。
+
+---
+
+## 六、需要使用者做的事（照順序，一次一件）
+
+1. **同意本計畫**（免費方案為主，超出時才另外問要不要 Workers Paid）。
+2. **建立 Cloudflare API Token**（權限：Workers 編輯、D1 編輯），連同帳號 ID 直接貼到 GitHub 倉庫的 Settings → Secrets（`CLOUDFLARE_API_TOKEN`、`CLOUDFLARE_ACCOUNT_ID`）。**不要貼在對話裡。**
+3. （只有在有會員用 Email 時）註冊 Resend 免費帳號，把 API key 貼到 GitHub Secret `RESEND_API_KEY`。
+4. 照【菲律賓】分部的指示，到 Namecheap 改 nameserver。
+5. 切換當天，到 SiteGround Site Tools → Devs → Cron Jobs 停掉排程。
+6. 12/28 確認新站正常後，下載 SiteGround 最後備份，之後就不用管它。
+
+---
+
+## 七、還不確定、要在第二階段確認的事
+
+- 官方市場和攻略網會不會擋 Worker，限流算法會不會變（S1 實測）。
+- `members.json` 裡有幾位會員用 Email、`config.local.php` 有哪些鍵、`img/items/` 有幾張、`records/` 有幾筆（S1 用一次性工作只看數量）。
+- starcg.online 在 SiteGround 上有沒有**信箱**。有的話，搬家後要另外處理（Cloudflare Email Routing 可以免費轉寄），要問總主控。
+- 舊站 **cg-hoshino.online 的 301 轉址**（`old-site-redirect.htaccess`）如果也放在 SiteGround，1/1 之後就會失效，舊網址的排名也會跟著不見。它不在這次的三個站裡，要請總主控決定（例如在 Cloudflare 用免費的轉址規則接手）。
+- 同一個 Cloudflare 帳號的 Cron Trigger 總共 5 個，要和【菲律賓】分部的站一起算。

@@ -1,0 +1,25 @@
+# starcg.online：Cloudflare Worker（靜態檔＋API）
+# 目前只部署到 workers.dev（S2～S5 測試用），還沒綁 starcg.online
+name = "starcg"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+preview_urls = false
+
+[assets]
+directory = "../dist"
+binding = "ASSETS"
+not_found_handling = "404-page"
+html_handling = "auto-trailing-slash"
+run_worker_first = ["/api/*"]
+
+[[durable_objects.bindings]]
+name = "UPSTREAM"
+class_name = "Upstream"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Upstream"]
+
+[observability]
+enabled = true

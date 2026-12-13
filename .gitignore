@@ -7,3 +7,9 @@ __pycache__/
 tools/mock/cache/
 .DS_Store
 tools/cache/
+worker/.dev.vars
+worker/.wrangler/
+worker/test/fixture-hits.log
+worker/test/fixtures/
+worker/test/compare-result.json
+worker/test/*.log
