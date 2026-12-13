@@ -13,3 +13,4 @@ worker/test/fixture-hits.log
 worker/test/fixtures/
 worker/test/compare-result.json
 worker/test/*.log
+worker/test/*.err
