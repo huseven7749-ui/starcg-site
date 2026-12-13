@@ -17,6 +17,32 @@
 | `tests/` | 公式單元測試、畫面與 SEO 檢查 |
 | `old-site-redirect.htaccess` | 舊站 cg-hoshino.online 的 301 轉址設定（保留舊站排名） |
 
+## 零、部署到 Cloudflare（2026-12 搬家後的做法）
+
+**部署＝在這台電腦執行 `node worker/scripts/deploy.mjs`**。這台電腦的 wrangler 已登入 Cloudflare 帳號 aajiace2，不需要 API Token，也不經過 GitHub Actions。
+
+- 它會依序做四件事：單元測試 → `node build.mjs` → 準備靜態檔（`worker/scripts/prep-assets.mjs`）→ `wrangler deploy`。
+- 只想試、不上線：`node worker/scripts/deploy.mjs --dry-run`。
+- 程式在 `worker/`：
+  - `/api/*.php` 網址照舊，由 Worker 處理。
+  - 官方市場的抓取、快取、成交紀錄、中韓對照、價格提醒會員，都放在 Durable Object「官方連線」（`worker/src/upstream.js`）。
+  - 瀏覽統計放在 D1 資料庫 `starcg`。
+- 排程（Cloudflare Cron Triggers，寫在 `worker/wrangler.toml`）：
+  - 每 10 分鐘：收成交 → 價格提醒 → 學韓文名。
+  - 每天台灣 05:10：同步寵物圖鑑、清理。
+  - 不用在主機上另外設 cron。
+- 密鑰都是 Worker secret，用 `npx wrangler secret put 名稱` 設定，不寫進任何檔案：
+  - `ALERT_ADMIN_KEY`：價格提醒站長金鑰。
+  - `RESEND_API_KEY`：寄 Email 提醒，選填；沒設就只送 Discord。
+- 價格提醒名冊 `static/api/_alert_codes.php` 會在部署時一起打包。`tools/alert-code.py` 改完名冊後，要再部署一次才會生效。
+- 和 SiteGround 並行期間，`wrangler.toml` 的 `ALERTS_ENABLED = "0"`（Worker 不送提醒），切換當天改成 `"1"`。
+- 本機測試：
+  - `sh worker/test/run-compare.sh`：PHP 版和 Worker 版逐欄比對。
+  - `sh worker/test/run-s4.sh`：價格提醒、搬資料。
+  - 跑之前要先開假官方 API：`php -S 127.0.0.1:8091 -t tools/mock`。
+
+下面「二」到「二之一」是 SiteGround 時期的做法，切換後只留作參考。
+
 ## 二、部署到 SiteGround
 
 1. **網域**：在 SiteGround「Site Tools」新增網站並使用 `starcg.online`。網域若在別家註冊，把 Nameserver 改成 SiteGround 提供的 `ns1/ns2.siteground.net`，或把 A 紀錄指到 SiteGround 給的 IP。

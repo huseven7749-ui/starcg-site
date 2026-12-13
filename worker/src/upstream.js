@@ -7,6 +7,7 @@ import { normName, stripBr, jsonOut, fail, phpGet } from './lib.js';
 import { mbLen, mbSub, toInt, toStr, now, sleep, round } from './php.js';
 import { marketFetch, historyFetch, historyUrl, parseLog, withAge, dictZh, dictKo, dictPairOk, dictRevOk } from './market.js';
 import { twDay, dailySummary } from './records.js';
+import { Alerts } from './alerts.js';
 import { phpTrim, isNumeric } from './php.js';
 import EQUIPMENT from '../../static/data/equipment.json';
 import CRAFTING from '../../static/data/crafting.json';
@@ -42,6 +43,7 @@ export class Upstream extends DurableObject {
     this.cacheWrites = 0;
     this.snaps = new Map();      // 批次查價的中韓對照快照
     this.dictOwned = false;
+    this.alerts = new Alerts(this);
     ctx.blockConcurrencyWhile(async () => {
       for (const s of SCHEMA.split(';').map(x => x.trim()).filter(Boolean)) this.sql.exec(s);
       this.loadDict();
@@ -501,6 +503,82 @@ export class Upstream extends DurableObject {
     return new Response(r.bodyBytes, { headers: { 'Content-Type': isGif(r.bodyBytes) ? 'image/gif' : 'image/png', 'Cache-Control': 'public, max-age=2592000' } });
   }
 
+  // ───── 一次性搬資料（SiteGround 的 cache/ → 這裡）：只有 Worker 驗過 IMPORT_KEY 才會轉進來 ─────
+  async importData(req) {
+    let b;
+    try { b = await req.json(); } catch { return Response.json({ ok: false, error: 'bad json' }, { status: 400 }); }
+    const kind = b?.kind, d = b?.data;
+    const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+    switch (kind) {
+      case 'dict': {
+        // SiteGround 學了好幾個月的為主，Worker 自己學到、SiteGround 沒有的接在後面
+        if (!isObj(d)) return Response.json({ ok: false, error: 'bad dict' }, { status: 400 });
+        const cur = this.dict;
+        this.sql.exec('DELETE FROM dict');
+        this.dictSeq = 0;
+        for (const k of ['ids', 'ko', 'zh']) {
+          const src = isObj(d[k]) ? d[k] : {};
+          for (const [a, v] of Object.entries(src)) this.sql.exec('INSERT OR REPLACE INTO dict (kind, k, v, seq) VALUES (?, ?, ?, ?)', k, String(a), String(v), ++this.dictSeq);
+          for (const [a, v] of cur[k]) if (!(a in src)) this.sql.exec('INSERT OR REPLACE INTO dict (kind, k, v, seq) VALUES (?, ?, ?, ?)', k, a, v, ++this.dictSeq);
+        }
+        this.loadDict(); this.dictOwned = false;
+        return Response.json({ ok: true, ids: this.dict.ids.size, ko: this.dict.ko.size, zh: this.dict.zh.size });
+      }
+      case 'hot': {
+        if (!isObj(d)) return Response.json({ ok: false, error: 'bad hot' }, { status: 400 });
+        const merged = new Map();
+        for (const [q, v] of Object.entries(d)) if (isObj(v)) merged.set(q, { s: Number(v.s) || 0, t: toInt(v.t) });
+        for (const [q, v] of this.hot) if (!merged.has(q)) merged.set(q, v);
+        this.sql.exec('DELETE FROM hot'); this.hotSeq = 0;
+        for (const [q, v] of merged) this.sql.exec('INSERT INTO hot (q, s, t, seq) VALUES (?, ?, ?, ?)', q, v.s, v.t, ++this.hotSeq);
+        this.loadHot();
+        return Response.json({ ok: true, hot: this.hot.size });
+      }
+      case 'records': {
+        // d = {rows: [[id, t, n, q, p, c], …], lastId}；重複的 id 略過
+        const rows = Array.isArray(d?.rows) ? d.rows : [];
+        let added = 0;
+        for (const r of rows) {
+          if (!Array.isArray(r) || r.length < 6) continue;
+          const [id, t, n, q, p, c] = r;
+          if (!Number.isInteger(id) || !Number.isInteger(t)) continue;
+          const before = this.sql.exec('SELECT 1 FROM records WHERE id = ?', id).toArray().length;
+          if (before) continue;
+          this.sql.exec('INSERT INTO records (id, t, n, q, p, c, day) VALUES (?, ?, ?, ?, ?, ?, ?)', id, t, String(n), toInt(q), toInt(p), toInt(c), twDay(t));
+          added++;
+        }
+        const st = JSON.parse(this.kvGet('records-state') || '{"lastId":0,"at":0}');
+        if (toInt(d?.lastId) > toInt(st.lastId)) { st.lastId = toInt(d.lastId); this.kvSet('records-state', JSON.stringify(st)); }
+        return Response.json({ ok: true, added, lastId: toInt(st.lastId) });
+      }
+      case 'members': {
+        if (!isObj(d)) return Response.json({ ok: false, error: 'bad members' }, { status: 400 });
+        this.kvSet('members', JSON.stringify(d));
+        return Response.json({ ok: true, members: Object.keys(d).length });
+      }
+      case 'learn': {
+        if (!isObj(d) || !isObj(d.tried)) return Response.json({ ok: false, error: 'bad learn' }, { status: 400 });
+        const cur = JSON.parse(this.kvGet('learn-state') || '{"tried":{}}');
+        const tried = { ...d.tried };
+        for (const [k, v] of Object.entries(cur.tried ?? {})) if (toInt(v) > toInt(tried[k])) tried[k] = v;
+        this.kvSet('learn-state', JSON.stringify({ tried }));
+        return Response.json({ ok: true, tried: Object.keys(tried).length });
+      }
+      case 'status': {
+        // 只回數量，不回內容
+        const all = this.alerts.read();
+        const ms = Object.values(all);
+        const rc = this.sql.exec('SELECT COUNT(*) AS n, MIN(day) AS a, MAX(day) AS b, MAX(id) AS m FROM records').toArray()[0];
+        return Response.json({ ok: true, dict: { ids: this.dict.ids.size, ko: this.dict.ko.size, zh: this.dict.zh.size }, hot: this.hot.size,
+          records: { n: rc.n, from: rc.a, to: rc.b, maxId: rc.m, lastId: toInt(JSON.parse(this.kvGet('records-state') || '{}').lastId) },
+          members: { n: ms.length, bound: ms.filter(m => m.token).length, enabled: ms.filter(m => m.enabled && m.token && !m.revoked).length,
+            discord: ms.filter(m => m.discord).length, email: ms.filter(m => m.email).length },
+          learn: Object.keys(JSON.parse(this.kvGet('learn-state') || '{"tried":{}}').tried ?? {}).length });
+      }
+    }
+    return Response.json({ ok: false, error: 'unknown kind' }, { status: 400 });
+  }
+
   // ───── 入口：Worker 轉進來的 /api/*.php ─────
   async fetch(req) {
     const url = new URL(req.url);
@@ -601,13 +679,19 @@ export class Upstream extends DurableObject {
       }
       case '/petimg': return this.petImg(rq, toStr(G.id));
       case '/itemimg': return this.itemImg(rq, toStr(G.id));
+      // 每 10 分鐘的排程分三段，各自是一次 Durable Object 請求（免費版每次請求最多 50 個子請求）
       case '/cron/tick': {
-        // 每 10 分鐘：收成交、（S4：價格提醒）、學韓文 4 個
-        const out = [];
-        try { const r = await this.recordsIngest(rq, 20); out.push(`成交：新增 ${r.added} 筆，抓取 ${r.pages} 頁，最新 id ${r.lastId}`); } catch (e) { out.push('成交失敗：' + e); }
-        try { out.push(await this.learnKo(rq, 4)); } catch (e) { out.push('學韓文失敗：' + e); }
-        return new Response(out.join('\n'));
+        try { const r = await this.recordsIngest(rq, 20); return new Response(`成交：新增 ${r.added} 筆，抓取 ${r.pages} 頁，最新 id ${r.lastId}`); } catch (e) { return new Response('成交失敗：' + e); }
       }
+      case '/cron/alerts': {
+        if (this.env.ALERTS_ENABLED !== '1') return new Response('價格提醒：並行期間暫停（ALERTS_ENABLED 不是 1）');
+        try { return new Response(await this.alerts.run(rq)); } catch (e) { return new Response('價格提醒失敗：' + e); }
+      }
+      case '/cron/learn': {
+        try { return new Response(await this.learnKo(rq, 4)); } catch (e) { return new Response('學韓文失敗：' + e); }
+      }
+      case '/alerts': return this.alerts.handle(req, rq.ip);
+      case '/import': return this.importData(req);
       case '/cron/daily': {
         const out = [];
         try { out.push((await this.petsSync(rq, 30)).msg); } catch (e) { out.push('圖鑑同步失敗：' + e); }

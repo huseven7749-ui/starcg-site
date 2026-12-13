@@ -81,3 +81,40 @@ export async function statsCleanup(env) {
     db.prepare('DELETE FROM stats_seen WHERE id NOT IN (SELECT id FROM stats_seen ORDER BY t DESC LIMIT 10000) AND (SELECT COUNT(*) FROM stats_seen) > 20000'),
   ]);
 }
+
+/**
+ * 一次性搬資料：SiteGround 的 cache/stats/stats.json → D1。
+ * {kind:'stats', data:{total, visitors, days, uv, seen}}：總數以 SiteGround 為準；seen 很多時由搬資料工具分批送（只送 seen 的那幾批不帶 total）
+ * {kind:'stats-status'}：只回數量
+ */
+export async function statsImport(env, body) {
+  const db = env.DB; await statsInit(db);
+  let b; try { b = JSON.parse(body); } catch { return Response.json({ ok: false, error: 'bad json' }, { status: 400 }); }
+  const d = b.data ?? {};
+  const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+  if (b.kind === 'stats') {
+    const w = [];
+    if (Number.isInteger(d.total)) w.push(db.prepare("INSERT INTO stats_kv (k, v) VALUES ('total', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v").bind(d.total));
+    if (Number.isInteger(d.visitors)) w.push(db.prepare("INSERT INTO stats_kv (k, v) VALUES ('visitors', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v").bind(d.visitors));
+    const days = new Set([...Object.keys(isObj(d.days) ? d.days : {}), ...Object.keys(isObj(d.uv) ? d.uv : {})]);
+    for (const day of days) {
+      if (!/^\d{4}-\d\d-\d\d$/.test(day)) continue;
+      w.push(db.prepare('INSERT INTO stats_days (day, views, uv) VALUES (?, ?, ?) ON CONFLICT(day) DO UPDATE SET views = excluded.views, uv = excluded.uv')
+        .bind(day, Math.trunc(Number(d.days?.[day]) || 0), Math.trunc(Number(d.uv?.[day]) || 0)));
+    }
+    const seen = Object.entries(isObj(d.seen) ? d.seen : {}).filter(([id, day]) => /^[0-9a-f]{12}$/.test(id) && /^\d{4}-\d\d-\d\d$/.test(String(day)));
+    for (let i = 0; i < seen.length; i += 30) {
+      const part = seen.slice(i, i + 30);
+      w.push(db.prepare('INSERT INTO stats_seen (id, day, t) VALUES ' + part.map(() => '(?, ?, ?)').join(', ') + ' ON CONFLICT(id) DO UPDATE SET day = MAX(day, excluded.day), t = MAX(t, excluded.t)')
+        .bind(...part.flatMap(([id, day]) => { const [y, m, dd] = String(day).split('-').map(Number); return [id, day, Math.floor(Date.UTC(y, m - 1, dd, 4) / 1000)]; })));
+    }
+    for (let i = 0; i < w.length; i += 50) await db.batch(w.slice(i, i + 50));
+    return Response.json({ ok: true, statements: w.length, days: days.size, seen: seen.length });
+  }
+  const [kv, days, seen] = await db.batch([
+    db.prepare('SELECT k, v FROM stats_kv'),
+    db.prepare('SELECT COUNT(*) AS n, MIN(day) AS a, MAX(day) AS b FROM stats_days'),
+    db.prepare('SELECT COUNT(*) AS n FROM stats_seen'),
+  ]);
+  return Response.json({ ok: true, kv: Object.fromEntries(kv.results.map(r => [r.k, r.v])), days: days.results[0], seen: seen.results[0].n });
+}

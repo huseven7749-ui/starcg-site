@@ -32,7 +32,7 @@
 - **沒有被 Cloudflare 擋**：每個回應都沒有 `cf-mitigated`，也沒有驗證頁。遇到的 503 是官方程式自己的忙碌回應，和 SiteGround 上現在每小時約 60 次 429/503 是同一回事，PHP 版的「等一下、改 1 條連線重試」照搬就行。
 - **CPU 證實要放進 Durable Object**：一次呼叫裡解析約 1.2 MB 的 JSON，實測 CPU 34 毫秒，超過免費 Worker 的 10 毫秒（這次沒被中斷，但不能依賴）。照原計畫，抓取和解析放在 DO 裡。
 - 測試是從這台電腦連過去的，分配到的是美國 SJC 節點。台灣、韓國玩家通常會分到亞洲節點。DO 建立時要加 `locationHint: "apac"`，讓它住在亞洲。
-- 部署用這台電腦上已登入的 wrangler（帳號 aajiace2）。GitHub Actions 自動部署要另外建 API Token，在 S4 才需要。
+- 部署用這台電腦上已登入的 wrangler（帳號 aajiace2）。12/13 總主控決定之後也都這樣部署（`node worker/scripts/deploy.mjs`），不建 API Token。
 
 ## S2 結果（2026-12-13）：市場核心六支 API 改寫完成
 
@@ -67,9 +67,6 @@ PHP 版（`php -S` 跑原本的 `dist/api`）和 Worker 版（`wrangler dev`）�
 
 - 韓文站差很多是因為 **Worker 的中韓對照是空的**：SiteGround 已經學了好幾個月，Worker 第一次查要把 14 頁中文版再抓一次才配得到，40 秒時限內抓不完。S4 把伺服器上的 `cache/dict/ko.json` 搬過來就會一樣。
 - CPU：Worker 每次 0～5 毫秒（免費上限 10 毫秒）。抓取和解析在 Durable Object 裡，最多 80 毫秒（上限 30 秒）。
-
-### 還沒做（S4）
-價格提醒、搬資料（韓文對照、成交紀錄、會員、瀏覽統計、熱門搜尋）、GitHub 自動部署。
 
 ## S3 結果（2026-12-13）：其餘功能和排程搬完
 
@@ -116,6 +113,47 @@ PHP 版（`php -S` 跑原本的 `dist/api`）和 Worker 版（`wrangler dev`）�
 - 剛部署完約 1 分鐘內，官方回了 30 次 429（太頻繁）。之後半小時 0 次。S5 並行期間要繼續看 `/api/status.php`。
 
 ---
+
+## S4 結果（2026-12-13）：價格提醒、搬資料工具、本機部署
+
+總主控 12/13 決定：**不建 Cloudflare API Token、不設 GitHub Secrets，部署一律用這台電腦已登入的 wrangler 手動執行**。
+
+- **部署＝`node worker/scripts/deploy.mjs`**：依序跑單元測試、建置、準備靜態檔、`wrangler deploy`，已實際跑過一次並部署到 workers.dev。
+  - 不帶參數的 `node build.mjs`，產生的贊助連結、教學影片、Naver 驗證碼和現在 starcg.online 上一樣（逐項比對過），不需要 GitHub 的變數。
+  - README 新增「零、部署到 Cloudflare」一節。
+- **價格提醒**（`worker/src/alerts.js`）：
+  - 會員資料存在 Durable Object，格式和雜湊照舊，會員不必重新開通。
+  - 名冊 `_alert_codes.php` 部署時自動打包。
+  - Discord 照舊。Email 改用 Resend，要設 secret `RESEND_API_KEY`，沒設就只送 Discord。
+  - 和 PHP 版逐欄比對：33 個動作（開通、換裝置、存設定、格式錯誤、測試通知次數上限、站長 5 個動作），314 個欄位，0 處不同（`worker/test/alerts-compare.mjs`）。
+  - 排程比對：同一份會員資料，PHP 的 `cron/alerts.php` 和 Worker 的排程記下的目前最低價完全一樣。
+  - 並行期間 `ALERTS_ENABLED = "0"`，Worker 不送通知，免得會員收到兩次。
+- **排程**：每 10 分鐘分三段（收成交 → 價格提醒 → 學韓文），每段是一次 Durable Object 請求，避免超過免費版每次 50 個子請求的上限。
+- **搬資料工具**（`worker/scripts/import-sg.mjs`）：
+  - 讀從 SiteGround 下載的 `cache` 資料夾，搬這幾樣：中韓對照、學韓文紀錄、熱門搜尋、成交紀錄（分批）、價格提醒會員、瀏覽統計（分批）。只印數量。
+  - 搬資料用一次性的 `IMPORT_KEY`。它是 Worker secret，金鑰本機存在 `worker/.import-key`，已排除在 git 外。沒帶對金鑰時，這個網址就當作不存在。
+  - 搬完執行 `--remove` 刪掉。
+  - 本機假資料測試 10/10 通過：各 API 看得到搬來的資料，再搬一次不會重複，金鑰錯會回 404。
+  - `IMPORT_KEY` 已設到 workers.dev。
+- **還要使用者做一件事**：從 SiteGround File Manager 下載 `cache` 資料夾（步驟在共用筆記 `starcg-sg-download-steps.md`）。試搬一次，切換當天再一次。
+- **SiteGround 的 GitHub Actions**：切換當天才停用（見下面 S5 清單），現在不動，SiteGround 照常部署。
+
+### S5 切換當天清單（草稿）
+1. 使用者再下載一次 `cache.zip`，然後執行：
+   - `node worker/scripts/import-sg.mjs <解壓後的 cache>`
+   - `node worker/scripts/import-sg.mjs --admin-key <同一個資料夾>`
+2. `wrangler.toml` 改成 `ALERTS_ENABLED = "1"`，再執行 `node worker/scripts/deploy.mjs`。
+3. 把 starcg.online 接到 Worker：在 `wrangler.toml` 加 custom domain，DNS 由【菲律賓】分部處理，MX、SPF、DKIM、DMARC、google-site-verification 不能刪。
+4. GitHub：
+   - 把 `.github/workflows/deploy.yml` 移到 `.github/workflows-archive/deploy-siteground.yml`。移到這裡就不會再觸發，檔案也還在。
+   - `market-names.yml` 最後「觸發 Deploy」那一步拿掉。名稱清單照樣每週 commit，下次手動部署時上線。
+5. 使用者在 SiteGround 關掉 cron。
+6. 執行 `node worker/scripts/import-sg.mjs --remove`，刪掉搬資料金鑰，再刪掉 `cache.zip` 和解壓的資料夾。
+
+### 要總主控決定的一件事：排程上線的心得
+- 現在 GitHub 每天台灣 00:10 會重新建置一次，日期設在未來的心得到那天會自動上線。改成手動部署後，這個功能就沒了。目前沒有排在未來的心得。
+- 推薦做法：在這台電腦的「工作排程器」加一個每天 00:10 執行 `node worker/scripts/deploy.mjs` 的工作。電腦沒開的話，下次開機補跑。
+- 這是固定的系統設定，要使用者同意才加。
 
 ## 一、盤點
 
@@ -234,13 +272,13 @@ Cron Triggers：每 10 分鐘（收成交＋價格提醒＋學韓文）、每天
 
 | 密鑰 | 現在放哪 | 搬到哪 | 怎麼搬 |
 |---|---|---|---|
-| 站長金鑰 `ALERT_ADMIN_KEY` | GitHub Secret，部署時寫成伺服器上的 `admin.key` | **Worker secret** `ALERT_ADMIN_KEY` | 部署流程用 `wrangler secret put` 從 GitHub Secret 經標準輸入灌進去，紀錄裡只會出現「已更新」。值不變，站長照舊登入 |
+| 站長金鑰 `ALERT_ADMIN_KEY` | GitHub Secret，部署時寫成伺服器上的 `admin.key` | **Worker secret** `ALERT_ADMIN_KEY` | （12/13 改）`import-sg.mjs --admin-key` 從下載的 `cache/alerts/admin.key` 經標準輸入設成 secret，不顯示。值不變，站長照舊登入 |
 | 開通碼 | 原碼**哪裡都沒存**。倉庫裡 `_alert_codes.php` 只有 SHA-256 雜湊（倉庫本來就公開） | 照樣把雜湊打包進 Worker | 雜湊算法（`sha256('sc-alert|'+…)`）在 Worker 裡用 WebCrypto 算出一模一樣的結果；`tools/alert-code.py` 改成輸出 JSON |
-| 會員資料（裝置雜湊、token 雜湊、Discord Webhook、Email） | 伺服器 `cache/alerts/members.json` | D1 `members` 表 | 寫一個**一次性的 GitHub Actions 工作**：用現有的 `SG_*` SSH 金鑰讀檔，直接 `wrangler d1 execute` 匯入，不印內容，跑完刪掉暫存檔。雜湊不變，**會員不必重新開通** |
+| 會員資料（裝置雜湊、token 雜湊、Discord Webhook、Email） | 伺服器 `cache/alerts/members.json` | D1 `members` 表 | （12/13 改）使用者從 File Manager 下載 `cache`，用 `worker/scripts/import-sg.mjs` 搬進 Durable Object，不印內容。雜湊不變，**會員不必重新開通** |
 | `config.local.php` | 伺服器上（內容不明） | 有密鑰的話改成 Worker secret | 同一個一次性工作只印「鍵名」，不印值 |
 | 統計的鹽值 `stats_salt` | 預設 `sc`（除非 config.local.php 改過） | Worker 環境變數 | 照用原值，訪客代碼才接得上 |
-| Resend API key（若需要） | — | Worker secret `RESEND_API_KEY` | 使用者自己貼到 GitHub Secret，部署流程灌進 Worker |
-| Cloudflare API Token、帳號 ID | — | GitHub Secret `CLOUDFLARE_API_TOKEN`、`CLOUDFLARE_ACCOUNT_ID` | 使用者在 Cloudflare 建好後，自己貼到 GitHub Secret |
+| Resend API key（若需要） | — | Worker secret `RESEND_API_KEY` | 使用者自己在這台電腦執行 `wrangler secret put RESEND_API_KEY` |
+| Cloudflare API Token、帳號 ID | — | （12/13 決定不建） | 改用這台電腦已登入的 wrangler |
 | `SG_*` | GitHub Secret | 搬資料、最後備份要用 | 12/31 主機到期後刪掉 |
 
 ---
@@ -297,8 +335,9 @@ Cron Triggers：每 10 分鐘（收成交＋價格提醒＋學韓文）、每天
 ## 六、需要使用者做的事（照順序，一次一件）
 
 1. **同意本計畫**（免費方案為主，超出時才另外問要不要 Workers Paid）。
-2. **建立 Cloudflare API Token**（權限：Workers 編輯、D1 編輯），連同帳號 ID 直接貼到 GitHub 倉庫的 Settings → Secrets（`CLOUDFLARE_API_TOKEN`、`CLOUDFLARE_ACCOUNT_ID`）。**不要貼在對話裡。**
-3. （只有在有會員用 Email 時）註冊 Resend 免費帳號，把 API key 貼到 GitHub Secret `RESEND_API_KEY`。
+2. ~~建立 Cloudflare API Token~~：12/13 總主控決定不建，改用本機 wrangler 部署。
+3. **從 SiteGround 下載 `cache` 資料夾**（步驟在共用筆記 `starcg-sg-download-steps.md`）：現在一次試搬，切換當天再一次。
+3-1. （只有在有會員用 Email 時）註冊 Resend 免費帳號，自己在這台電腦執行 `npx wrangler secret put RESEND_API_KEY`（在 `worker/` 底下），把 key 貼進去。**不要貼在對話裡。**
 4. 照【菲律賓】分部的指示，到 Namecheap 改 nameserver。
 5. 切換當天，到 SiteGround Site Tools → Devs → Cron Jobs 停掉排程。
 6. 12/28 確認新站正常後，下載 SiteGround 最後備份，之後就不用管它。

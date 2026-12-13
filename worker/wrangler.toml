@@ -13,6 +13,12 @@ not_found_handling = "404-page"
 html_handling = "auto-trailing-slash"
 run_worker_first = ["/api/*", "/img/pets/*", "/img/items/*"]
 
+# 價格提醒名冊 static/api/_alert_codes.php 當文字打包進去（由 tools/alert-code.py 維護，部署時自動帶最新的）
+[[rules]]
+type = "Text"
+globs = ["**/*.php"]
+fallthrough = true
+
 [[durable_objects.bindings]]
 name = "UPSTREAM"
 class_name = "Upstream"
@@ -29,6 +35,10 @@ database_id = "fa387c87-efab-4ce0-9871-57ab43cbccd9"
 # 每 10 分鐘：收成交紀錄、學韓文名；每天台灣 05:10：同步寵物圖鑑、清舊資料
 [triggers]
 crons = ["*/10 * * * *", "10 21 * * *"]
+
+# 價格提醒的排程：和 SiteGround 並行期間先關著（"0"），免得會員收到兩次通知；切換當天改成 "1" 再部署
+[vars]
+ALERTS_ENABLED = "0"
 
 [observability]
 enabled = true

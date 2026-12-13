@@ -2,7 +2,7 @@
 import { cfgFrom } from './config.js';
 import { normName, jsonOut, fail, phpGet } from './lib.js';
 import { mbSub, toStr } from './php.js';
-import { stats, statsCleanup } from './stats.js';
+import { stats, statsCleanup, statsImport } from './stats.js';
 import { fx } from './fx.js';
 export { Upstream } from './upstream.js';
 
@@ -28,7 +28,14 @@ export default {
     if (!path.startsWith('/api/')) return env.ASSETS.fetch(req);
     // 內部檔與設定檔不對外（同 tools/router.php）
     if (/^\/api\/(_.*|config.*)\.php$/.test(path)) return new Response('Forbidden', { status: 403 });
-    if (req.method !== 'GET') return fail(req, 'method', 405);   // 目前這幾支都只收 GET（價格提醒在 S4）
+    // 價格提醒：POST JSON（PHP alerts.php）
+    if (path === '/api/alerts.php') {
+      if (req.method !== 'POST') return fail(req, 'method', 405);
+      return upstreamStub(env).fetch('https://upstream/alerts', { method: 'POST', body: await req.text(), headers: { 'x-client-ip': req.headers.get('CF-Connecting-IP') || '0.0.0.0' } });
+    }
+    // 一次性搬資料：只有設了 Worker secret IMPORT_KEY、而且帶對金鑰才收，否則當作不存在
+    if (path === '/api/__import') return importData(req, env);
+    if (req.method !== 'GET') return fail(req, 'method', 405);
 
     if (UPSTREAM_ROUTES[path]) return toDO(env, req, UPSTREAM_ROUTES[path], url.search.slice(1));
     if (path === '/api/batch.php') return batch(req, env, url);
@@ -40,11 +47,32 @@ export default {
   // 排程：每 10 分鐘收成交＋學韓文（S4 加價格提醒），每天台灣 05:10 同步寵物圖鑑＋清理
   async scheduled(event, env, ctx) {
     const daily = event.cron === '10 21 * * *';
-    const r = await upstreamStub(env).fetch('https://upstream' + (daily ? '/cron/daily' : '/cron/tick'), { headers: { 'x-client-ip': 'cron' } });
-    console.log(await r.text());
+    // 每 10 分鐘：收成交 → 價格提醒 → 學韓文（順序同 PHP stats.php 的例行工作），每段各一次 Durable Object 請求
+    const steps = daily ? ['/cron/daily'] : ['/cron/tick', '/cron/alerts', '/cron/learn'];
+    const out = [];
+    for (const s of steps) {
+      try { const r = await upstreamStub(env).fetch('https://upstream' + s, { headers: { 'x-client-ip': 'cron' } }); out.push(await r.text()); }
+      catch (e) { out.push(s + ' 失敗：' + e); }
+    }
+    console.log(out.join('\n'));
     try { await statsCleanup(env); } catch (e) { console.log('stats cleanup failed', String(e)); }
   },
 };
+
+async function importData(req, env) {
+  const key = env.IMPORT_KEY || '';
+  const got = req.headers.get('x-import-key') || '';
+  const enc = new TextEncoder();
+  const a = enc.encode(key), b = enc.encode(got);
+  let same = key.length >= 32 && a.length === b.length && req.method === 'POST';
+  if (same) { let r = 0; for (let i = 0; i < a.length; i++) r |= a[i] ^ b[i]; same = r === 0; }
+  if (!same) return new Response('Not Found', { status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+  const body = await req.text();
+  let kind = '';
+  try { kind = JSON.parse(body)?.kind; } catch {}
+  if (kind === 'stats' || kind === 'stats-status') return statsImport(env, body);
+  return upstreamStub(env).fetch('https://upstream/import', { method: 'POST', body });
+}
 
 /** /img/pets/{id}.gif、/img/items/{id}.gif：先看靜態檔，再看邊緣快取，都沒有才請 Durable Object 向來源抓一次 */
 async function image(req, env, ctx, kind, id) {
