@@ -43,6 +43,14 @@ const cases = [
   ['hot', 'T2 熱門搜尋 韓文站', '/api/hot.php?lang=ko'],
   ['dict', 'D1 中韓對照', '/api/dict.php'],
   ['status', 'S1 最近一小時失敗統計', '/api/status.php'],
+  ['daily', 'Y1 每日市場動態（順便收最新 2 頁成交）', '/api/daily.php'],
+  ['daily', 'Y2 每日市場動態 韓文站', '/api/daily.php?lang=ko'],
+  ['daily', 'Y3 日期亂填（改回今天）', '/api/daily.php?day=1999-01-01'],
+  ['pets', 'P1 寵物圖鑑', '/api/pets.php'],
+  ['stats', 'V1 瀏覽人數（開新頁）', '/api/stats.php?c=abcdef1234&v=1'],
+  ['stats', 'V2 心跳', '/api/stats.php?c=abcdef1234'],
+  ['stats', 'V3 代碼不合法（不計）', '/api/stats.php?c=x&v=1'],
+  ['fx', 'F1 匯率', '/api/fx.php'],
   ['market', 'M16 官方一直回 503 忙碌（等 2 秒重試，最後放棄）', '/api/market.php?q=' + enc('忙碌')],
   ['market', 'M17 官方回 429 要等 10 秒（全站冷卻）', '/api/market.php?q=' + enc('限流')],
   ['market', 'M18 冷卻中查別的（直接回 503，不打官方）', '/api/market.php?q=' + enc('皮靴')],
@@ -86,7 +94,7 @@ for (const [ep, name, p] of cases) {
   else diff(a.json, b.json, '', out, cnt);
   // 304：帶上剛拿到的 ETag 再要一次
   let n304 = '';
-  if (b.status === 200 && b.etag && ep !== 'batch') {
+  if (b.status === 200 && b.etag && ep !== 'batch' && ep !== 'stats') {   // stats 每打一次就記一次，不重打
     const r = await fetch(WK + p, { headers: { 'If-None-Match': b.etag } });
     n304 = r.status === 304 ? '304 正常' : `回 ${r.status}`;
   }

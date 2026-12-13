@@ -5,7 +5,18 @@ import { DurableObject } from 'cloudflare:workers';
 import { cfgFrom } from './config.js';
 import { normName, stripBr, jsonOut, fail, phpGet } from './lib.js';
 import { mbLen, mbSub, toInt, toStr, now, sleep, round } from './php.js';
-import { marketFetch, historyFetch, withAge, dictZh, dictKo, dictPairOk, dictRevOk } from './market.js';
+import { marketFetch, historyFetch, historyUrl, parseLog, withAge, dictZh, dictKo, dictPairOk, dictRevOk } from './market.js';
+import { twDay, dailySummary } from './records.js';
+import { phpTrim, isNumeric } from './php.js';
+import EQUIPMENT from '../../static/data/equipment.json';
+import CRAFTING from '../../static/data/crafting.json';
+import PETS_SEED from '../../static/data/pets.json';   // 跟網站一起部署的圖鑑（PHP 版的 data/pets.json），第一次啟動時當作現有資料
+
+const isGif = b => b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38;
+const isPng = b => b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4E && b[3] === 0x47;
+const isImgResp = (r, max) => !!(r && r.code === 200 && r.bodyBytes && r.bodyBytes.length > 40 && r.bodyBytes.length < max && (isGif(r.bodyBytes) || isPng(r.bodyBytes)));
+const phpTrimStr = v => phpTrim(v == null ? '' : String(v));
+const isNumericV = v => isNumeric(v);
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS cache (k TEXT PRIMARY KEY, ns TEXT NOT NULL, data TEXT NOT NULL, at INTEGER NOT NULL);
@@ -13,6 +24,8 @@ CREATE INDEX IF NOT EXISTS cache_ns_at ON cache(ns, at);
 CREATE TABLE IF NOT EXISTS dict (kind TEXT NOT NULL, k TEXT NOT NULL, v TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (kind, k));
 CREATE TABLE IF NOT EXISTS hot (q TEXT PRIMARY KEY, s REAL NOT NULL, t INTEGER NOT NULL, seq INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS records (id INTEGER PRIMARY KEY, t INTEGER NOT NULL, n TEXT NOT NULL, q INTEGER NOT NULL, p INTEGER NOT NULL, c INTEGER NOT NULL, day TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS records_day ON records(day, id);
 `;
 
 export class Upstream extends DurableObject {
@@ -197,7 +210,8 @@ export class Upstream extends DurableObject {
       rq.sub--;
       try {
         const r = await fetch(url, { headers, redirect: 'follow', signal: AbortSignal.timeout((timeout ?? cfg.timeout) * 1000) });
-        out[url] = { code: r.status, body: await r.text(), err: null };
+        const bytes = new Uint8Array(await r.arrayBuffer());
+        out[url] = { code: r.status, body: new TextDecoder().decode(bytes), bodyBytes: bytes, err: null };
       } catch (e) { out[url] = { code: 0, body: null, err: String(e?.message || e) }; }
     };
     const workers = Array.from({ length: Math.max(1, Math.min(concurrency ?? cfg.concurrency, queue.length)) }, async () => {
@@ -305,6 +319,188 @@ export class Upstream extends DurableObject {
     return fail(req, code === 429 ? 'too many requests, please wait a minute' : 'upstream unavailable', code === 429 ? 429 : 502);
   }
 
+  // ───── 全市場成交收集（PHP records_ingest）─────
+  recordsDay(day) {
+    return this.sql.exec('SELECT id, t, n, q, p, c FROM records WHERE day = ? ORDER BY id', day).toArray();
+  }
+  async recordsIngest(rq, maxPages, skipIfBusy = false) {
+    // 同一時間只跑一份（PHP 用檔案鎖）；訪客觸發的補抓遇到正在跑就算了
+    if (this.ingesting) { if (skipIfBusy) return { added: 0, pages: 0, lastId: 0 }; try { await this.ingesting; } catch {} }
+    const run = (async () => {
+      const state = JSON.parse(this.kvGet('records-state') || '{"lastId":0,"at":0}');
+      if (skipIfBusy && now() - toInt(state.at) <= 600) return { added: 0, pages: 0, lastId: toInt(state.lastId) };
+      const lastId = toInt(state.lastId);
+      const fresh = new Map(); let pages = 0, maxSeen = lastId, done = false;
+      for (let page = 1; page <= maxPages && !done; page++) {
+        const [got] = await this.fetchPages(rq, p => historyUrl(this.cfg, 'all', p, '', '30d'), [page]);
+        pages++;
+        const logs = got[page]?.logs;
+        if (!Array.isArray(logs) || !logs.length) break;
+        for (const l of logs) {
+          let row;
+          if (!l || typeof l !== 'object' || !(row = parseLog(l)) || row.id === null) continue;
+          if (row.id <= lastId) { done = true; continue; }
+          fresh.set(row.id, row); maxSeen = Math.max(maxSeen, row.id);
+        }
+        if (lastId === 0 && page >= 3) done = true;   // 第一次只回補最近幾頁
+        if (!done) await sleep(250);
+      }
+      if (fresh.size) {
+        // 順便學中韓名稱對照：第 1 頁再用韓文抓一次，依紀錄 id 配對
+        const [ko] = await this.fetchPages(rq, p => historyUrl(this.cfg, 'all', p, '', '30d', 'ko'), [1]);
+        const pairs = [];
+        for (const l of (ko[1]?.logs ?? [])) { let r; if (l && typeof l === 'object' && (r = parseLog(l)) && r.id !== null && fresh.has(r.id)) pairs.push([null, fresh.get(r.id).n, r.n]); }
+        if (pairs.length) await this.dictLearn(pairs);
+        for (const id of [...fresh.keys()].sort((a, b) => a - b)) {
+          const r = fresh.get(id);
+          this.sql.exec('INSERT OR IGNORE INTO records (id, t, n, q, p, c, day) VALUES (?, ?, ?, ?, ?, ?, ?)', r.id, r.t, r.n, r.q, r.p, r.c, twDay(r.t));
+        }
+      }
+      this.kvSet('records-state', JSON.stringify({ lastId: maxSeen, at: now() }));
+      this.sql.exec('DELETE FROM records WHERE day < ?', twDay(now() - 120 * 86400));   // 只保留 120 天
+      return { added: fresh.size, pages, lastId: maxSeen };
+    })();
+    this.ingesting = run;
+    try { return await run; } finally { if (this.ingesting === run) this.ingesting = null; }
+  }
+
+  // ───── 主動學韓文名（PHP learn_ko）─────
+  learnNames() {
+    const names = [];
+    for (const e of (EQUIPMENT.items ?? [])) if (e?.[0]) names.push(String(e[0]));
+    for (const list of Object.values(CRAFTING.cats ?? {})) for (const it of (Array.isArray(list) ? list : Object.values(list ?? {}))) {
+      if (it?.n) names.push(String(it.n));
+      for (const m of (it?.m ?? [])) if (m?.[0]) names.push(String(m[0]).replace(/^[一二三四五六七八九十]+級/u, ''));
+    }
+    for (const p of this.petsList()) if (p?.name) names.push(String(p.name));
+    return [...new Set(names.filter(Boolean))];
+  }
+  async learnKo(rq, max = 4) {
+    const state = JSON.parse(this.kvGet('learn-state') || '{"tried":{}}');
+    const t = now(); const todo = [];
+    for (const n of this.learnNames()) {
+      if (this.dict.zh.has(n)) continue;
+      if (t - toInt(state.tried[n] ?? 0) < 7 * 86400) continue;
+      todo.push(n);
+      if (todo.length >= max) break;
+    }
+    for (const n of todo) {
+      state.tried[n] = t;
+      try { await historyFetch(this.ctxFor({ ...rq, dict: this.dict }), n, 'all', 1, '30d', 'ko'); } catch {}
+      await sleep(300);
+    }
+    const got = todo.filter(n => this.dict.zh.has(n)).length;
+    const keys = Object.keys(state.tried);
+    if (keys.length > 5000) state.tried = Object.fromEntries(keys.slice(-5000).map(k => [k, state.tried[k]]));
+    this.kvSet('learn-state', JSON.stringify(state));
+    const missing = this.learnNames().filter(n => !this.dict.zh.has(n)).length;
+    return `韓文名：查 ${todo.length} 個，學到 ${got} 個，名錄還缺 ${missing} 個`;
+  }
+
+  // ───── 寵物圖鑑（PHP _pets.php）─────
+  /** 第一次啟動：把跟網站一起部署的圖鑑當成現有資料（PHP 版 data/pets.json 的修改時間就是部署時間） */
+  petsSeed() {
+    if (this.petsSeeded) return;
+    this.petsSeeded = true;
+    if (this.kvGet('pets') === null && Array.isArray(PETS_SEED) && PETS_SEED.length) { this.kvSet('pets', JSON.stringify(PETS_SEED)); this.kvSet('pets-mtime', String(now())); }
+  }
+  petsList() {
+    this.petsSeed();
+    if (this.petsCache === undefined) { const s = this.kvGet('pets'); try { this.petsCache = s ? JSON.parse(s) : []; } catch { this.petsCache = []; } }
+    return this.petsCache;
+  }
+  petsState() { try { return JSON.parse(this.kvGet('pets-state') || '{}'); } catch { return {}; } }
+  async petsSync(rq, timeout = 30) {
+    const done = (ok, msg, count = 0, changed = false) => {
+      this.kvSet('pets-state', JSON.stringify({ ...this.petsState(), at: now(), ok, count, msg, mtime: toInt(this.kvGet('pets-mtime')) }));
+      return { ok, msg, count, changed };
+    };
+    const src = this.cfg.upstream_pets;
+    const r = (await this.httpMulti(rq, [src], 1, timeout))[src];
+    let list = null;
+    if (r && r.code === 200) { try { list = JSON.parse(String(r.body).replace(/^﻿/, '')); } catch {} }
+    if (!Array.isArray(list)) return done(false, `下載失敗（HTTP ${r?.code ?? 0}），保留現有資料`);
+    const clean = list.filter(p => p && typeof p === 'object' && !Array.isArray(p) && phpTrimStr(p.name) !== ''
+      && ['hp', 'power', 'defense', 'speed', 'magic'].every(k => isNumericV(p[k])));
+    this.petsSeed();
+    const oldText = this.kvGet('pets');
+    const oldCount = oldText ? this.petsList().length : 0;
+    if (clean.length < 100 || clean.length < oldCount * 0.8) return done(false, `資料筆數異常（${clean.length} / 原本 ${oldCount}），不覆寫`, clean.length);
+    const json = JSON.stringify(clean);
+    if (oldText !== null && json === oldText) {
+      this.kvSet('pets-mtime', String(now()));      // 記住「確認過是最新的」時間
+      return done(true, `圖鑑無變動（${clean.length} 筆）`, clean.length);
+    }
+    if (oldText !== null) this.kvSet('pets-prev', oldText);
+    this.kvSet('pets', json); this.kvSet('pets-mtime', String(now())); this.petsCache = clean; this.petIds = null;
+    return done(true, `已更新圖鑑：${clean.length} 筆（原本 ${oldCount} 筆）`, clean.length, true);
+  }
+  async petsSyncIfStale(rq, maxAge = 86400, retry = 21600, timeout = 8) {
+    const mtime = toInt(this.kvGet('pets-mtime'));
+    if (mtime && now() - mtime < maxAge) return null;
+    if (now() - toInt(this.petsState().at) < retry) return null;
+    if (this.petsSyncing) return null;
+    this.petsSyncing = true;
+    try { return await this.petsSync(rq, timeout); } finally { this.petsSyncing = false; }
+  }
+  petImageIds() {
+    if (!this.petIds) {
+      const ids = new Set();
+      for (const p of this.petsList()) {
+        ids.add(String(p.imageId ?? '').replace(/\D/g, ''));
+        for (const s of (p.skins ?? [])) ids.add(String(s?.imageId ?? '').replace(/\D/g, ''));
+      }
+      ids.delete(''); this.petIds = ids;
+    }
+    return this.petIds;
+  }
+
+  // ───── 圖片延遲快取（PHP petimg.php、itemimg.php）：圖片由 Worker 存在 Cloudflare 邊緣快取 ─────
+  async petImg(rq, id) {
+    const remote = this.cfg.upstream_pet_img.replace('%s', id);
+    const redirect = () => new Response(null, { status: 302, headers: { Location: remote } });
+    if (!this.petImageIds().has(id) || !this.rateAllow(rq.ip)) return redirect();   // 只允許圖鑑裡有的編號，避免被當成開放代理
+    const r = (await this.httpMulti(rq, [remote], 1, 10, { Accept: 'image/*' }))[remote];
+    const b = r?.bodyBytes;
+    const ok = r && r.code === 200 && b && b.length > 40 && b.length < 2_000_000 && (isGif(b) || isPng(b) || (b[0] === 0xFF && b[1] === 0xD8));
+    if (!ok) return redirect();
+    return new Response(b, { headers: { 'Content-Type': 'image/gif', 'Cache-Control': 'public, max-age=2592000' } });
+  }
+  async itemImg(rq, id) {
+    const sources = [`https://member.starcg.net/metamo/item/${id}.gif`, `https://member.starcg.net/metamo/png/${id}.png`];
+    const t = now();
+    this.img404 ??= new Map();
+    if (t - (this.img404.get(id) ?? 0) < 86400) return new Response(null, { status: 404, headers: { 'Cache-Control': 'public, max-age=3600' } });
+    // 每個 IP 每分鐘最多讓伺服器向官方取 60 張新圖
+    this.imgRl ??= new Map();
+    const d = (this.imgRl.get(rq.ip) ?? []).filter(x => t - x < 60);
+    if (d.length >= this.cfg.item_img_per_ip) { this.imgRl.set(rq.ip, d); return new Response(null, { status: 429, headers: { 'Retry-After': '30' } }); }
+    d.push(t); this.imgRl.set(rq.ip, d);
+    if (this.imgRl.size > 5000) for (const [k, v] of this.imgRl) if (!v.length || t - v[v.length - 1] >= 60) this.imgRl.delete(k);
+    // 全站每分鐘取圖上限；超過就讓瀏覽器直接向官方取
+    const m = Math.floor(t / 60);
+    this.imgBudget ??= { m: 0, n: 0 };
+    const used = this.imgBudget.m === m ? this.imgBudget.n : 0;
+    if (used >= this.cfg.item_img_per_min) return new Response(null, { status: 302, headers: { Location: sources[0] } });
+    this.imgBudget = { m, n: used + 1 };
+    // 和查價共用全站 2 條連線名額
+    const slots = await this.slotsAcquire(1, 4);
+    if (!slots && !this.cfg.no_limits) return new Response(null, { status: 302, headers: { Location: sources[0] } });
+    let r = null;
+    try {
+      for (const u of sources) {
+        r = (await this.httpMulti(rq, [u], 1, 10, { Accept: 'image/*' }))[u];
+        if (isImgResp(r, 500_000)) break;
+      }
+    } finally { this.slotsRelease(slots); }
+    if (!isImgResp(r, 500_000)) {
+      const missing = r?.code === 404;
+      if (missing) this.img404.set(id, t);
+      return new Response(null, { status: missing ? 404 : 502, headers: { 'Cache-Control': missing ? 'public, max-age=3600' : 'no-store' } });
+    }
+    return new Response(r.bodyBytes, { headers: { 'Content-Type': isGif(r.bodyBytes) ? 'image/gif' : 'image/png', 'Cache-Control': 'public, max-age=2592000' } });
+  }
+
   // ───── 入口：Worker 轉進來的 /api/*.php ─────
   async fetch(req) {
     const url = new URL(req.url);
@@ -379,6 +575,45 @@ export class Upstream extends DurableObject {
       }
       case '/dict': {
         return jsonOut(req, { ok: true, zh: Object.fromEntries(this.dict.zh) }, 200, 3600);
+      }
+      case '/daily': {
+        let day = toStr(G.day ?? '');
+        if (!/^\d{4}-\d\d-\d\d$/.test(day) || day > twDay(now()) || day < twDay(now() - 120 * 86400)) day = twDay(now());
+        // 沒設定排程時的保險：距離上次收集超過 10 分鐘就順便補抓最新 2 頁
+        const st = JSON.parse(this.kvGet('records-state') || '{}');
+        if (now() - toInt(st.at) > 600 && this.rateAllow(rq.ip)) await this.recordsIngest(rq, 2, true);
+        const [data] = await this.cachedGet(rq, 'daily', 'd|' + day, 600, false, async () => dailySummary(day, d => this.recordsDay(d), now()), false);
+        if (!data) return fail(req, 'unavailable', 502);
+        if (lang === 'ko') for (const k of ['hot', 'up', 'down']) for (const row of (data[k] ?? [])) { if (row.n !== undefined) { const kn = dictKo(this.dict, String(row.n)); if (kn !== '') row.kn = kn; } }
+        return jsonOut(req, withAge(data), 200, 120);
+      }
+      case '/pets': {
+        this.petsSeed();
+        if (!this.kvGet('pets')) await this.petsSync(rq, 15);
+        else await this.petsSyncIfStale(rq, 'refresh' in G ? 0 : 86400);
+        const body = this.kvGet('pets') || '';
+        const mtime = toInt(this.kvGet('pets-mtime'));
+        const etag = '"' + mtime.toString(16) + '-' + new TextEncoder().encode(body).length.toString(16) + '"';
+        if ((req.headers.get('If-None-Match') || '').trim() === etag) return new Response(null, { status: 304, headers: { ETag: etag } });
+        if (body === '' || body[0] !== '[') return fail(req, 'no data', 503);
+        return new Response(body, { headers: { 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff', 'X-Robots-Tag': 'noindex',
+          'Cache-Control': 'public, max-age=3600, stale-while-revalidate=86400', 'Last-Modified': new Date(mtime * 1000).toUTCString(), ETag: etag } });
+      }
+      case '/petimg': return this.petImg(rq, toStr(G.id));
+      case '/itemimg': return this.itemImg(rq, toStr(G.id));
+      case '/cron/tick': {
+        // 每 10 分鐘：收成交、（S4：價格提醒）、學韓文 4 個
+        const out = [];
+        try { const r = await this.recordsIngest(rq, 20); out.push(`成交：新增 ${r.added} 筆，抓取 ${r.pages} 頁，最新 id ${r.lastId}`); } catch (e) { out.push('成交失敗：' + e); }
+        try { out.push(await this.learnKo(rq, 4)); } catch (e) { out.push('學韓文失敗：' + e); }
+        return new Response(out.join('\n'));
+      }
+      case '/cron/daily': {
+        const out = [];
+        try { out.push((await this.petsSync(rq, 30)).msg); } catch (e) { out.push('圖鑑同步失敗：' + e); }
+        this.sql.exec('DELETE FROM records WHERE day < ?', twDay(now() - 120 * 86400));
+        this.sql.exec("DELETE FROM cache WHERE (ns IN ('market', 'history') AND at < ?) OR (ns = 'daily' AND at < ?)", now() - 86400, now() - 3 * 86400);
+        return new Response(out.join('\n'));
       }
       case '/status': {
         const t = now();

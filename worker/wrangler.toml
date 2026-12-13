@@ -11,7 +11,7 @@ directory = "../dist"
 binding = "ASSETS"
 not_found_handling = "404-page"
 html_handling = "auto-trailing-slash"
-run_worker_first = ["/api/*"]
+run_worker_first = ["/api/*", "/img/pets/*", "/img/items/*"]
 
 [[durable_objects.bindings]]
 name = "UPSTREAM"
@@ -20,6 +20,15 @@ class_name = "Upstream"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Upstream"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "starcg"
+database_id = "fa387c87-efab-4ce0-9871-57ab43cbccd9"
+
+# 每 10 分鐘：收成交紀錄、學韓文名；每天台灣 05:10：同步寵物圖鑑、清舊資料
+[triggers]
+crons = ["*/10 * * * *", "10 21 * * *"]
 
 [observability]
 enabled = true
