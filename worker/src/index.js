@@ -22,10 +22,15 @@ export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
     const path = url.pathname;
+    // 同 SiteGround .htaccess：http → https、www → 不帶 www（本機測試不轉）
+    const local = url.hostname === '127.0.0.1' || url.hostname === 'localhost';
+    if (!local && (url.protocol === 'http:' || url.hostname.startsWith('www.'))) {
+      return Response.redirect('https://' + url.hostname.replace(/^www\./, '') + path + url.search, 301);
+    }
     // 寵物圖、道具圖延遲快取（PHP .htaccess：檔案不存在時交給 petimg.php／itemimg.php）
     let m;
     if ((m = /^\/img\/(pets|items)\/(\d{1,9})\.gif$/.exec(path))) return image(req, env, ctx, m[1], m[2]);
-    if (!path.startsWith('/api/')) return env.ASSETS.fetch(req);
+    if (!path.startsWith('/api/')) return page(req, env, url);
     // 內部檔與設定檔不對外（同 tools/router.php）
     if (/^\/api\/(_.*|config.*)\.php$/.test(path)) return new Response('Forbidden', { status: 403 });
     // 價格提醒：POST JSON（PHP alerts.php）
@@ -55,9 +60,35 @@ export default {
       catch (e) { out.push(s + ' 失敗：' + e); }
     }
     console.log(out.join('\n'));
-    try { await statsCleanup(env); } catch (e) { console.log('stats cleanup failed', String(e)); }
+    if (daily) { try { await statsCleanup(env); } catch (e) { console.log('stats cleanup failed', String(e)); } }   // 一天清一次（D1 免費版每天讀 500 萬列，清理要數整張表）
   },
 };
+
+/**
+ * 一般頁面：排程上線（worker/scripts/schedule-variants.mjs 部署時先建好「之後某天的網站」）。
+ * 台灣今天已經到了某個預先建好的日期，而且這個網址在那天的版本不一樣，就回那天的版本；否則照常回靜態檔。
+ */
+let variants = null;   // 每個 isolate 讀一次（部署後才會變）
+async function page(req, env, url) {
+  const path = url.pathname;
+  if (path.startsWith('/__v/')) return env.ASSETS.fetch(new Request(url.origin + '/__404__', req));   // 預先建好的版本不能直接看
+  if (req.method !== 'GET' && req.method !== 'HEAD') return env.ASSETS.fetch(req);
+  if (!variants) {
+    try { const r = await env.ASSETS.fetch(new Request(url.origin + '/__v/manifest.json')); variants = r.ok ? await r.json() : { dates: {} }; }
+    catch { variants = { dates: {} }; }
+    variants.sets = Object.fromEntries(Object.entries(variants.dates || {}).map(([d, files]) => [d, new Set(files)]));
+  }
+  const today = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10);
+  const d = Object.keys(variants.sets).filter(x => x <= today).sort().pop();
+  if (!d) return env.ASSETS.fetch(req);
+  const set = variants.sets[d];
+  const rel = decodeURIComponent(path.slice(1));
+  if (path.endsWith('/') ? set.has(rel + 'index.html') : set.has(rel) || set.has(rel + '.html')) {
+    return env.ASSETS.fetch(new Request(url.origin + '/__v/' + d + path + url.search, req));
+  }
+  if (!path.endsWith('/') && set.has(rel + '/index.html')) return Response.redirect(url.origin + path + '/' + url.search, 307);   // 同 auto-trailing-slash
+  return env.ASSETS.fetch(req);
+}
 
 async function importData(req, env) {
   const key = env.IMPORT_KEY || '';

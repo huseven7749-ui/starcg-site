@@ -16,10 +16,10 @@ const args = Object.fromEntries(process.argv.slice(2).map(a => {
 }));
 const PREVIEW = !!args.preview;
 const SITE = String(args.site || 'https://starcg.online').replace(/\/+$/, '');
-const OUT = path.join(ROOT, PREVIEW ? 'preview' : 'dist');
+const OUT = args.out ? path.resolve(ROOT, String(args.out)) : path.join(ROOT, PREVIEW ? 'preview' : 'dist');   // --out=資料夾：Worker 的排程上線預先建置用
 const SRC = path.join(ROOT, 'src');
 const BUILD_DATE = new Date().toISOString().slice(0, 10);
-const TODAY_TW = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10);     // 台灣今天；心得日期晚於今天的先不發佈（排程上線）
+const TODAY_TW = /^\d{4}-\d\d-\d\d$/.test(String(args.today || '')) ? String(args.today) : new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10);   // --today=日期：假裝今天是那天（排程上線預先建置用）；心得日期晚於今天的先不發佈
 const SHOW_FUTURE = process.argv.includes('--future');
 const REGISTER_URL = 'https://member.starcg.net/register.php?ref=Hsu12rDUCzP.PwC3';
 const GOOGLE_VERIFY = args.google || '';      // Search Console 驗證碼（可留空，改用 DNS 驗證）

@@ -77,7 +77,7 @@ export class Alerts {
     try { d = JSON.parse(this.o.kvGet('members') || '{}'); } catch { d = {}; }
     return sync(isObj(d) ? d : {});
   }
-  write(all) { this.o.kvSet('members', JSON.stringify(all)); }
+  write(all) { if (!this.o.kvSet('members', JSON.stringify(all))) throw new Error('members write failed'); }   // 沒存進去就整個請求失敗，免得回給會員「已存好」
   /** 讀 → fn 改 → 寫（Durable Object 單執行緒，等同 PHP 的檔案鎖）；fn 回傳 [新資料, 回傳值] */
   mutate(fn) { const [all, ret] = fn(this.read()); this.write(all); return ret; }
 

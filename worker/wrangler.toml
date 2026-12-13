@@ -11,7 +11,9 @@ directory = "../dist"
 binding = "ASSETS"
 not_found_handling = "404-page"
 html_handling = "auto-trailing-slash"
-run_worker_first = ["/api/*", "/img/pets/*", "/img/items/*"]
+# 頁面也先經過 Worker（排程上線：日期排在未來的心得到那天才出現，見 worker/scripts/schedule-variants.mjs）；
+# 帶雜湊的 CSS／JS、圖示、怪物圖、心得圖片、資料檔直接給靜態檔，不算 Worker 請求次數
+run_worker_first = ["/*", "!/assets/*", "!/icons/*", "!/img/monsters/*", "!/posts/img/*", "!/data/*", "!/favicon.ico", "!/apple-touch-icon.png", "!/icon.svg", "!/sw.js"]
 
 # 價格提醒名冊 static/api/_alert_codes.php 當文字打包進去（由 tools/alert-code.py 維護，部署時自動帶最新的）
 [[rules]]

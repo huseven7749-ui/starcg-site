@@ -45,7 +45,8 @@ export class Upstream extends DurableObject {
     this.dictOwned = false;
     this.alerts = new Alerts(this);
     ctx.blockConcurrencyWhile(async () => {
-      for (const s of SCHEMA.split(';').map(x => x.trim()).filter(Boolean)) this.sql.exec(s);
+      // 免費版每天寫入列數用完時寫入會失敗：建表失敗不擋讀取（表早就建好了）
+      for (const s of SCHEMA.split(';').map(x => x.trim()).filter(Boolean)) { try { this.sql.exec(s); } catch (e) { console.log('schema', String(e)); } }
       this.loadDict();
       this.loadHot();
       const lg = this.kvGet('upstream-log');
@@ -56,76 +57,79 @@ export class Upstream extends DurableObject {
   }
 
   kvGet(k) { const r = this.sql.exec('SELECT v FROM kv WHERE k = ?', k).toArray(); return r.length ? r[0].v : null; }
-  kvSet(k, v) { this.sql.exec('INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v', k, v); }
+  /** 寫入失敗（例如免費版每天寫入列數用完）只記 log、不讓整個請求失敗：查價照樣能用，只是這次沒存起來 */
+  kvSet(k, v) {
+    try { this.sql.exec('INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v', k, v); return true; }
+    catch (e) { console.log('kv write failed', k, String(e)); return false; }
+  }
 
   // ───── 中韓對照（PHP cache/dict/ko.json）─────
+  // 存成 kv 'dict' 一列 JSON（[[k, v], …] 保留學到的順序）：Durable Object 每次醒來只讀 1 列（免費版每天讀 500 萬列），學到新的也只寫 1 列。
+  // 舊的 dict 表（S2～S4 試搬前）只在沒有 kv 'dict' 時讀一次。
   loadDict() {
     const d = { ids: new Map(), ko: new Map(), zh: new Map() };
-    this.dictSeq = 0;
-    for (const r of this.sql.exec('SELECT kind, k, v, seq FROM dict ORDER BY seq').toArray()) {
-      this.dictSeq = Math.max(this.dictSeq, r.seq);
-      d[r.kind]?.set(r.k, r.v);
-    }
+    const blob = this.kvGet('dict');
+    let ok = false;
+    if (blob) { try { const j = JSON.parse(blob); for (const k of ['ids', 'ko', 'zh']) for (const [a, v] of (j[k] ?? [])) d[k].set(String(a), String(v)); ok = true; } catch {} }
+    if (!ok) for (const r of this.sql.exec('SELECT kind, k, v FROM dict ORDER BY seq').toArray()) d[r.kind]?.set(r.k, r.v);
     // 舊資料裡學錯的對照讀進來時就略過（同 PHP dict_get）
     for (const [zh, ko] of [...d.zh]) if (!dictPairOk(zh, ko)) d.zh.delete(zh);
     for (const [ko, zh] of [...d.ko]) if (!dictRevOk(zh, ko)) d.ko.delete(ko);
     this.dict = d;
+    if (!ok && (d.ids.size || d.ko.size || d.zh.size)) this.dictSave();   // 舊表轉成一列，之後醒來只讀這一列
   }
+  dictSave() { this.kvSet('dict', JSON.stringify({ ids: [...this.dict.ids], ko: [...this.dict.ko], zh: [...this.dict.zh] })); }
   dictPut(kind, k, v) {
     // 寫入時才複製（copy-on-write）：已經開始的請求手上還是舊的那份，和 PHP 每個請求只讀一次 ko.json 的行為一樣
     if (!this.dictOwned) { this.dict = { ids: new Map(this.dict.ids), ko: new Map(this.dict.ko), zh: new Map(this.dict.zh) }; this.dictOwned = true; }
     const m = this.dict[kind];
-    if (m.has(k)) this.sql.exec('UPDATE dict SET v = ? WHERE kind = ? AND k = ?', v, kind, k);
-    else this.sql.exec('INSERT OR REPLACE INTO dict (kind, k, v, seq) VALUES (?, ?, ?, ?)', kind, k, v, ++this.dictSeq);
-    m.set(k, v);
+    m.set(k, v);   // 已有的鍵改值時位置不變（同 PHP 陣列）
   }
   /** @param pairs [[id|null, zh, ko], …]（PHP dict_learn） */
   async dictLearn(pairs) {
     pairs = pairs.filter(p => p[1] !== '' && p[2] !== '' && p[1] !== p[2]);
     if (!pairs.length) return;
-    const d = this.dict;
     let changed = false;
     for (let [id, zh, ko] of pairs) {
       zh = stripBr(zh); ko = stripBr(ko);
       if (zh === '' || ko === '' || !dictRevOk(zh, ko)) continue;
+      const d = this.dict;
       if (id && d.ids.get(String(id)) !== zh) { this.dictPut('ids', String(id), zh); changed = true; }
-      if (d.ko.get(ko) !== zh) { this.dictPut('ko', ko, zh); changed = true; }
-      if (dictPairOk(zh, ko) && d.zh.get(zh) !== ko) { this.dictPut('zh', zh, ko); changed = true; }
+      if (this.dict.ko.get(ko) !== zh) { this.dictPut('ko', ko, zh); changed = true; }
+      if (dictPairOk(zh, ko) && this.dict.zh.get(zh) !== ko) { this.dictPut('zh', zh, ko); changed = true; }
     }
     if (!changed) return;
     this.dictOwned = false;   // 這次的修改完成，之後再改要另外複製
     for (const kind of ['ids', 'ko', 'zh']) {
-      const m = d[kind];
+      const m = this.dict[kind];
       if (m.size <= 8000) continue;
-      const drop = [...m.keys()].slice(0, m.size - 6000);
-      for (const k of drop) { m.delete(k); this.sql.exec('DELETE FROM dict WHERE kind = ? AND k = ?', kind, k); }
+      for (const k of [...m.keys()].slice(0, m.size - 6000)) m.delete(k);
     }
+    this.dictSave();
   }
 
   // ───── 熱門搜尋（PHP hot_record／hot_top）─────
+  // 熱門搜尋也存成 kv 'hot' 一列 JSON（醒來只讀 1 列）；舊的 hot 表只在沒有 kv 'hot' 時讀一次
   loadHot() {
     this.hot = new Map();
-    this.hotSeq = 0;
-    for (const r of this.sql.exec('SELECT q, s, t, seq FROM hot ORDER BY seq').toArray()) { this.hot.set(r.q, { s: r.s, t: r.t }); this.hotSeq = Math.max(this.hotSeq, r.seq); }
+    const blob = this.kvGet('hot');
+    if (blob) { try { for (const [q, v] of JSON.parse(blob)) this.hot.set(q, { s: Number(v.s) || 0, t: toInt(v.t) }); return; } catch {} }
+    for (const r of this.sql.exec('SELECT q, s, t FROM hot ORDER BY seq').toArray()) this.hot.set(r.q, { s: r.s, t: r.t });
+    if (this.hot.size) this.hotSave();
   }
+  hotSave() { this.kvSet('hot', JSON.stringify([...this.hot])); }
   hotRecord(q) {
     q = normName(q);
     if (mbLen(q) < 2 || mbLen(q) > this.cfg.hot_max_len) return;
     const half = this.cfg.hot_half_life, t = now();
     const cur = this.hot.get(q) ?? { s: 0, t };
     const s = cur.s * Math.pow(0.5, (t - cur.t) / half) + 1;
-    const isNew = !this.hot.has(q);
     this.hot.set(q, { s: round(s, 4), t });
-    if (isNew) this.sql.exec('INSERT INTO hot (q, s, t, seq) VALUES (?, ?, ?, ?)', q, round(s, 4), t, ++this.hotSeq);
-    else this.sql.exec('UPDATE hot SET s = ?, t = ? WHERE q = ?', round(s, 4), t, q);
     if (this.hot.size > 300) {
       const score = v => v.s * Math.pow(0.5, (t - v.t) / half);
-      const keep = [...this.hot].sort((a, b) => score(b[1]) - score(a[1])).slice(0, 200);
-      this.hot = new Map(keep);
-      this.sql.exec('DELETE FROM hot');
-      this.hotSeq = 0;
-      for (const [k, v] of keep) this.sql.exec('INSERT INTO hot (q, s, t, seq) VALUES (?, ?, ?, ?)', k, v.s, v.t, ++this.hotSeq);
+      this.hot = new Map([...this.hot].sort((a, b) => score(b[1]) - score(a[1])).slice(0, 200));
     }
+    this.hotSave();
   }
   hotTop(n = 10) {
     const t = now(), half = this.cfg.hot_half_life;
@@ -146,7 +150,7 @@ export class Upstream extends DurableObject {
         ns + '\u0000' + key, ns, JSON.stringify(data), now());
     } catch (e) { console.log('cache write failed', ns, String(e)); }
     // 取代 cron/cleanup.php：每寫 200 次清一次超過 1 天的查價快取
-    if (++this.cacheWrites % 200 === 0) this.sql.exec("DELETE FROM cache WHERE ns IN ('market', 'history') AND at < ?", now() - 86400);
+    if (++this.cacheWrites % 200 === 0) { try { this.sql.exec("DELETE FROM cache WHERE ns IN ('market', 'history') AND at < ?", now() - 86400); } catch {} }
   }
 
   // ───── 限流、名額、節奏（PHP rate_allow／upstream_budget／upstream_slots_*／upstream_pace／upstream_backoff）─────
@@ -322,9 +326,18 @@ export class Upstream extends DurableObject {
   }
 
   // ───── 全市場成交收集（PHP records_ingest）─────
+  /** 某一天的成交。今天以前的那幾天不會再變，整天存成一列（cache 'rday'），每日動態每 10 分鐘重算時只讀 1 列，不用讀幾千列 */
   recordsDay(day) {
-    return this.sql.exec('SELECT id, t, n, q, p, c FROM records WHERE day = ? ORDER BY id', day).toArray();
+    const past = day < twDay(now());
+    if (past) {
+      const c = this.cacheRead('rday', day);
+      if (c && Array.isArray(c.rows)) return c.rows.map(([id, t, n, q, p, cc]) => ({ id, t, n, q, p, c: cc }));
+    }
+    const rows = this.sql.exec('SELECT id, t, n, q, p, c FROM records WHERE day = ? ORDER BY id', day).toArray();
+    if (past) this.cacheWrite('rday', day, { rows: rows.map(r => [r.id, r.t, r.n, r.q, r.p, r.c]) });
+    return rows;
   }
+  recordsDayDrop(day) { try { this.sql.exec('DELETE FROM cache WHERE k = ?', 'rday\u0000' + day); } catch {} }
   async recordsIngest(rq, maxPages, skipIfBusy = false) {
     // 同一時間只跑一份（PHP 用檔案鎖）；訪客觸發的補抓遇到正在跑就算了
     if (this.ingesting) { if (skipIfBusy) return { added: 0, pages: 0, lastId: 0 }; try { await this.ingesting; } catch {} }
@@ -353,10 +366,13 @@ export class Upstream extends DurableObject {
         const pairs = [];
         for (const l of (ko[1]?.logs ?? [])) { let r; if (l && typeof l === 'object' && (r = parseLog(l)) && r.id !== null && fresh.has(r.id)) pairs.push([null, fresh.get(r.id).n, r.n]); }
         if (pairs.length) await this.dictLearn(pairs);
+        const today = twDay(now()), late = new Set();
         for (const id of [...fresh.keys()].sort((a, b) => a - b)) {
-          const r = fresh.get(id);
-          this.sql.exec('INSERT OR IGNORE INTO records (id, t, n, q, p, c, day) VALUES (?, ?, ?, ?, ?, ?, ?)', r.id, r.t, r.n, r.q, r.p, r.c, twDay(r.t));
+          const r = fresh.get(id), day = twDay(r.t);
+          this.sql.exec('INSERT OR IGNORE INTO records (id, t, n, q, p, c, day) VALUES (?, ?, ?, ?, ?, ?, ?)', r.id, r.t, r.n, r.q, r.p, r.c, day);
+          if (day < today) late.add(day);
         }
+        for (const day of late) this.recordsDayDrop(day);   // 半夜剛過時收到前一天的成交：那天整天的快取作廢
       }
       this.kvSet('records-state', JSON.stringify({ lastId: maxSeen, at: now() }));
       this.sql.exec('DELETE FROM records WHERE day < ?', twDay(now() - 120 * 86400));   // 只保留 120 天
@@ -513,15 +529,13 @@ export class Upstream extends DurableObject {
       case 'dict': {
         // SiteGround 學了好幾個月的為主，Worker 自己學到、SiteGround 沒有的接在後面
         if (!isObj(d)) return Response.json({ ok: false, error: 'bad dict' }, { status: 400 });
-        const cur = this.dict;
-        this.sql.exec('DELETE FROM dict');
-        this.dictSeq = 0;
+        const cur = this.dict, next = { ids: new Map(), ko: new Map(), zh: new Map() };
         for (const k of ['ids', 'ko', 'zh']) {
           const src = isObj(d[k]) ? d[k] : {};
-          for (const [a, v] of Object.entries(src)) this.sql.exec('INSERT OR REPLACE INTO dict (kind, k, v, seq) VALUES (?, ?, ?, ?)', k, String(a), String(v), ++this.dictSeq);
-          for (const [a, v] of cur[k]) if (!(a in src)) this.sql.exec('INSERT OR REPLACE INTO dict (kind, k, v, seq) VALUES (?, ?, ?, ?)', k, a, v, ++this.dictSeq);
+          for (const [a, v] of Object.entries(src)) next[k].set(String(a), String(v));
+          for (const [a, v] of cur[k]) if (!next[k].has(a)) next[k].set(a, v);
         }
-        this.loadDict(); this.dictOwned = false;
+        this.dict = next; this.dictOwned = false; this.dictSave(); this.loadDict();
         return Response.json({ ok: true, ids: this.dict.ids.size, ko: this.dict.ko.size, zh: this.dict.zh.size });
       }
       case 'hot': {
@@ -529,24 +543,22 @@ export class Upstream extends DurableObject {
         const merged = new Map();
         for (const [q, v] of Object.entries(d)) if (isObj(v)) merged.set(q, { s: Number(v.s) || 0, t: toInt(v.t) });
         for (const [q, v] of this.hot) if (!merged.has(q)) merged.set(q, v);
-        this.sql.exec('DELETE FROM hot'); this.hotSeq = 0;
-        for (const [q, v] of merged) this.sql.exec('INSERT INTO hot (q, s, t, seq) VALUES (?, ?, ?, ?)', q, v.s, v.t, ++this.hotSeq);
-        this.loadHot();
+        this.hot = merged; this.hotSave();
         return Response.json({ ok: true, hot: this.hot.size });
       }
       case 'records': {
         // d = {rows: [[id, t, n, q, p, c], …], lastId}；重複的 id 略過
         const rows = Array.isArray(d?.rows) ? d.rows : [];
         let added = 0;
+        const days = new Set();
         for (const r of rows) {
           if (!Array.isArray(r) || r.length < 6) continue;
           const [id, t, n, q, p, c] = r;
           if (!Number.isInteger(id) || !Number.isInteger(t)) continue;
-          const before = this.sql.exec('SELECT 1 FROM records WHERE id = ?', id).toArray().length;
-          if (before) continue;
-          this.sql.exec('INSERT INTO records (id, t, n, q, p, c, day) VALUES (?, ?, ?, ?, ?, ?, ?)', id, t, String(n), toInt(q), toInt(p), toInt(c), twDay(t));
-          added++;
+          const cur = this.sql.exec('INSERT OR IGNORE INTO records (id, t, n, q, p, c, day) VALUES (?, ?, ?, ?, ?, ?, ?)', id, t, String(n), toInt(q), toInt(p), toInt(c), twDay(t));
+          if (cur.rowsWritten > 0) { added++; days.add(twDay(t)); }
         }
+        for (const day of days) this.recordsDayDrop(day);
         const st = JSON.parse(this.kvGet('records-state') || '{"lastId":0,"at":0}');
         if (toInt(d?.lastId) > toInt(st.lastId)) { st.lastId = toInt(d.lastId); this.kvSet('records-state', JSON.stringify(st)); }
         return Response.json({ ok: true, added, lastId: toInt(st.lastId) });
@@ -568,9 +580,9 @@ export class Upstream extends DurableObject {
         // 只回數量，不回內容
         const all = this.alerts.read();
         const ms = Object.values(all);
-        const rc = this.sql.exec('SELECT COUNT(*) AS n, MIN(day) AS a, MAX(day) AS b, MAX(id) AS m FROM records').toArray()[0];
+        const rc = this.sql.exec('SELECT MIN(day) AS a, MAX(day) AS b, MAX(id) AS m FROM records').toArray()[0];   // 不數總筆數：COUNT(*) 會讀全部的列
         return Response.json({ ok: true, dict: { ids: this.dict.ids.size, ko: this.dict.ko.size, zh: this.dict.zh.size }, hot: this.hot.size,
-          records: { n: rc.n, from: rc.a, to: rc.b, maxId: rc.m, lastId: toInt(JSON.parse(this.kvGet('records-state') || '{}').lastId) },
+          records: { from: rc.a, to: rc.b, maxId: rc.m, lastId: toInt(JSON.parse(this.kvGet('records-state') || '{}').lastId) },
           members: { n: ms.length, bound: ms.filter(m => m.token).length, enabled: ms.filter(m => m.enabled && m.token && !m.revoked).length,
             discord: ms.filter(m => m.discord).length, email: ms.filter(m => m.email).length },
           learn: Object.keys(JSON.parse(this.kvGet('learn-state') || '{"tried":{}}').tried ?? {}).length });
@@ -690,13 +702,13 @@ export class Upstream extends DurableObject {
       case '/cron/learn': {
         try { return new Response(await this.learnKo(rq, 4)); } catch (e) { return new Response('學韓文失敗：' + e); }
       }
-      case '/alerts': return this.alerts.handle(req, rq.ip);
+      case '/alerts': try { return await this.alerts.handle(req, rq.ip); } catch (e) { console.log('alerts', String(e)); return fail(req, 'busy', 503); }
       case '/import': return this.importData(req);
       case '/cron/daily': {
         const out = [];
         try { out.push((await this.petsSync(rq, 30)).msg); } catch (e) { out.push('圖鑑同步失敗：' + e); }
         this.sql.exec('DELETE FROM records WHERE day < ?', twDay(now() - 120 * 86400));
-        this.sql.exec("DELETE FROM cache WHERE (ns IN ('market', 'history') AND at < ?) OR (ns = 'daily' AND at < ?)", now() - 86400, now() - 3 * 86400);
+        this.sql.exec("DELETE FROM cache WHERE (ns IN ('market', 'history') AND at < ?) OR (ns = 'daily' AND at < ?) OR (ns = 'rday' AND k < ?)", now() - 86400, now() - 3 * 86400, 'rday\u0000' + twDay(now() - 9 * 86400));
         return new Response(out.join('\n'));
       }
       case '/status': {

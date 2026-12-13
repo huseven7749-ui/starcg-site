@@ -3,6 +3,7 @@
 # 需要 PHP 假官方 API 先在 127.0.0.1:8091 跑（php -S 127.0.0.1:8091 -t tools/mock）
 T=$(cd "$(dirname "$0")" && pwd); W="$T/.."; R="$W/.."
 powershell -NoProfile -ExecutionPolicy Bypass -File "$T/reset.ps1" >/dev/null
+cp "$T/php-config.local.php" "$R/dist/api/config.local.php"
 rm -rf "$R/dist/cache/alerts"
 (cd "$T" && node fixture-server.mjs 8092 > "$T/fixture.log" 2>&1) &
 (cd "$R" && php -S 127.0.0.1:8090 -t dist tools/router.php > "$T/php.log" 2>&1) &
