@@ -48,8 +48,4 @@ jobs:
           [ -n "$ok" ] || { echo "::error::推不上 main"; exit 1; }
           echo "已更新：$N"
           echo "pushed=1" >> "$GITHUB_OUTPUT"
-      - name: 觸發部署
-        if: steps.commit.outputs.pushed == '1'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh workflow run deploy.yml --ref main
+      # 2026-12 搬到 Cloudflare 後不再自動部署：新的名稱清單在下次本機部署（node worker/scripts/deploy.mjs）時上線

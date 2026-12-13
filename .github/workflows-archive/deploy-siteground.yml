@@ -1,3 +1,5 @@
+# 【已停用】2026-12 搬到 Cloudflare 前，部署到 SiteGround 用的流程。放在 workflows-archive/ 不會被 GitHub 執行，只留作備份。
+# 現在的部署方式：在這台電腦執行 node worker/scripts/deploy.mjs（見 README「零、部署到 Cloudflare」）
 # 自動部署：推到 main 分支 → 建置 → 測試 → 用 SSH 把 dist/ 同步到 SiteGround 的 public_html
 # 需要在 GitHub 倉庫 Settings → Secrets and variables → Actions 設定：
 #   SG_HOST  SiteGround SSH 主機（例如 ssgxx.siteground.biz 或 Site Tools 顯示的主機名）

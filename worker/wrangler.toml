@@ -4,6 +4,11 @@ name = "starcg"
 main = "src/index.js"
 compatibility_date = "2026-12-01"
 workers_dev = true
+# 切換：starcg.online 和 www 接到這個 Worker（部署時 Cloudflare 自動建 DNS 記錄；先請【菲律賓】分部刪掉指向 SiteGround 的 A／CNAME 記錄，MX、TXT 不動）
+routes = [
+  { pattern = "starcg.online", custom_domain = true },
+  { pattern = "www.starcg.online", custom_domain = true },
+]
 preview_urls = false
 
 [assets]
@@ -40,7 +45,7 @@ crons = ["*/10 * * * *", "10 21 * * *"]
 
 # 價格提醒的排程：和 SiteGround 並行期間先關著（"0"），免得會員收到兩次通知；切換當天改成 "1" 再部署
 [vars]
-ALERTS_ENABLED = "0"
+ALERTS_ENABLED = "1"
 
 [observability]
 enabled = true
