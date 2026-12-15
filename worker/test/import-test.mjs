@@ -27,7 +27,7 @@ writeFileSync(join(dir, 'records', '2026-12-12.ndjson'), rows.map(r => JSON.stri
 writeFileSync(join(dir, 'records', 'state.json'), JSON.stringify({ lastId: 5039, at: now - 100 }));
 const members = {
   mem1aaaaaaaaaaaa: { code: h('c|TEST-TEST-TEST'), label: 'T1', created: now - 86400, items: [{ n: '水晶', max: 999999999, c: 0, x: 0 }, { n: '水的水晶碎片', max: 1, c: 0, x: 1 }, { n: '硬皮靴', max: 999999999, c: 1, x: 0 }],
-    enabled: true, device: h('d|dev12345'), token: h('t|' + TOKEN), boundAt: now - 3600, email: 'test@example.com', discord: '' },
+    enabled: true, device: h('d|dev12345'), token: h('t|' + TOKEN), boundAt: now - 3600, email: 'test@example.com', discord: 'https://discord.com/api/webhooks/10000/xxxxxxxxxxxxxxxxxxxxxxxx' },
   mem2bbbbbbbbbbbb: { code: h('c|TEST-TEST-TES2'), label: 'T2', created: now - 86400, items: [{ n: '水晶', max: 5, c: 0, x: 0 }], enabled: false, email: '', discord: '' },
 };
 writeFileSync(join(dir, 'alerts', 'members.json'), JSON.stringify(members));

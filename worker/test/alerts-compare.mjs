@@ -34,11 +34,9 @@ async function run(base) {
   await step('me', () => call({ action: 'me', token: S.token }));
   await step('舊 token 不能用', () => call({ action: 'me', token: S.oldToken }));
   await step('沒開通', () => call({ action: 'me', token: 'short' }));
-  await step('存設定', () => call({ action: 'save', token: S.token, enabled: 1, discord: '', email: ' test@example.com ',
+  await step('存設定', () => call({ action: 'save', token: S.token, enabled: 1, discord: ' https://discord.com/api/webhooks/10000/xxxxxxxxxxxxxxxxxxxxxxxx ', email: 'test@example.com',
     items: [{ n: '水的水晶碎片', max: 900, c: 0 }, { n: '【硬皮靴】', max: '5000', c: 1, x: true }, { n: '', max: 1 }, { n: 'x', max: 0 }, { n: '　藥草　', max: 99999999999 }, { n: 'e', max: 1 }] }));
   await step('Webhook 格式不對', () => call({ action: 'save', token: S.token, discord: 'https://example.com/hook', items: [] }));
-  await step('Email 格式不對', () => call({ action: 'save', token: S.token, email: 'not-an-email', items: [] }));
-  await step('Email 格式不對 2', () => call({ action: 'save', token: S.token, email: 'a@b', items: [] }));
   await step('me（存好之後）', () => call({ action: 'me', token: S.token }));
   for (let i = 1; i <= 4; i++) await step(`測試通知 第 ${i} 次（第 4 次要被擋）`, () => call({ action: 'test', token: S.token }));
   await step('站長 停用第 2 個', () => call({ action: 'admin_revoke', key: ADMIN, id: S.ids[1], on: 1 }));
@@ -58,9 +56,11 @@ async function run(base) {
     S.ids.forEach((c, i) => { s = s.split(c).join(`ID${i}`); });
     if (S.token) s = s.split(S.token).join('TOKEN');
     if (S.oldToken) s = s.split(S.oldToken).join('TOKEN0');
-    return JSON.parse(s, (k, x) => (['created', 'boundAt', 'checkedAt'].includes(k) && typeof x === 'number' && x > 0 ? 'TIME' : x));
+    // Worker 版 2026-12 起只發 Discord：不收也不回 email，比的時候兩邊都拿掉（Worker 有沒有漏出 email 在最後另外查）
+    return JSON.parse(s, (k, x) => (k === 'email' ? undefined : ['created', 'boundAt', 'checkedAt'].includes(k) && typeof x === 'number' && x > 0 ? 'TIME' : x));
   };
-  return steps.map(([n, r]) => [n, sub(r)]);
+  const leak = JSON.stringify(steps).includes('test@example.com');
+  return Object.assign(steps.map(([n, r]) => [n, sub(r)]), { leak });
 }
 
 function diff(a, b, path, out, cnt) {
@@ -89,4 +89,5 @@ for (let i = 0; i < A.length; i++) {
   console.log(`${out.length ? '✗' : '✓'} ${A[i][0]}（${cnt.n} 欄，PHP ${A[i][1].status}${A[i][1].json?.error ? ' ' + A[i][1].json.error : ''}）`);
   out.slice(0, 8).forEach(d => console.log('    ' + d));
 }
+console.log(`${B.leak ? '✗' : '✓'} Worker 送了 email 也不會存、不會回`);
 console.log(`\n價格提醒：${A.length} 個動作、${fields} 個欄位、${diffs} 處不同`);

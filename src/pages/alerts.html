@@ -22,9 +22,9 @@
   <div class="al-items" id="al-items"></div>
   <p class="small muted al-hint">{{t:al.itemHint}}</p>
   <h3 class="al-sub">{{t:al.notify}}</h3>
-  <div class="grid g2">
+  <div>
     <label class="field"><span>{{t:al.discord}}{{tip:al.discordHelp}}</span><input class="input" id="al-discord" type="url" inputmode="url" placeholder="https://discord.com/api/webhooks/…" spellcheck="false"></label>
-    <label class="field"><span>{{t:al.email}}</span><input class="input" id="al-email" type="email" inputmode="email" placeholder="you@example.com" spellcheck="false"></label>
+    <p class="small muted" style="margin:8px 0 0">{{t:al.emailStopped}}</p>
   </div>
   <div class="al-btns">
     <button type="button" class="btn primary" id="al-save"><svg class="ic" aria-hidden="true"><use href="#i-download"/></svg>{{t:al.save}}</button>

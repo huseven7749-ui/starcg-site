@@ -44,6 +44,7 @@ export default {
 
     if (UPSTREAM_ROUTES[path]) return toDO(env, req, UPSTREAM_ROUTES[path], url.search.slice(1));
     if (path === '/api/batch.php') return batch(req, env, url);
+    if (path === '/api/market-names.php') return marketNames(env, url);
     if (path === '/api/stats.php') return stats(req, env, url);
     if (path === '/api/fx.php') return fx(req, env, cfgFrom(env));
     return new Response('Not Found', { status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
@@ -88,6 +89,22 @@ async function page(req, env, url) {
   }
   if (!path.endsWith('/') && set.has(rel + '/index.html')) return Response.redirect(url.origin + path + '/' + url.search, 307);   // 同 auto-trailing-slash
   return env.ASSETS.fetch(req);
+}
+
+/**
+ * 市場道具名稱：GitHub Actions 每週一更新 main 的 static/data/market-names.json，這裡直接拿那份（邊緣快取 6 小時），
+ * 所以不用重新部署也不用金鑰。GitHub 連不上或內容不對，就用部署時帶上來的那份。
+ */
+const NAMES_URL = 'https://raw.githubusercontent.com/huseven7749-ui/starcg-site/main/static/data/market-names.json';
+async function marketNames(env, url) {
+  let body = null;
+  try {
+    const r = await fetch(NAMES_URL, { cf: { cacheTtlByStatus: { '200-299': 21600, '300-599': 0 }, cacheEverything: true }, signal: AbortSignal.timeout(5000) });
+    if (r.ok) { const t = await r.text(), j = JSON.parse(t); if (Array.isArray(j.items) && j.items.length > 1000 && j.items.every(n => typeof n === 'string')) body = t; }
+  } catch (e) { console.log('market names', String(e)); }
+  const src = body ? 'github' : 'built';
+  if (!body) body = await (await env.ASSETS.fetch(new Request(url.origin + '/data/market-names.json'))).text();
+  return new Response(body, { headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'public, max-age=3600', 'X-Names-Source': src, 'X-Content-Type-Options': 'nosniff' } });
 }
 
 async function importData(req, env) {

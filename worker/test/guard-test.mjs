@@ -1,0 +1,25 @@
+// 寫入額度保護：用很低的上限（省寫入 3000、只留必要 5000、搬資料 7000）測三段都會啟動。用法：sh guard-test.sh
+const WK = 'http://127.0.0.1:8787', KEY = '0'.repeat(64), enc = encodeURIComponent;
+const post = (kind, data) => fetch(WK + '/api/__import', { method: 'POST', headers: { 'x-import-key': KEY }, body: JSON.stringify({ kind, data }) }).then(r => r.json());
+const st = async () => (await post('status')).today;
+const rows = (base, n) => Array.from({ length: n }, (_, i) => [base + i, Math.floor(Date.now() / 1000) - 86400 * 2 + i, '測試品', 1, 100, 0]);
+const cron = async () => (await fetch(WK + '/cdn-cgi/handler/scheduled?cron=*/10+*+*+*+*')).status;
+const checks = [], ok = (n, c) => checks.push([n, !!c]);
+let t = await st(); ok(`一開始等級 0（${t.written} 列）`, t.level === 0);
+let w0 = t.written; await fetch(WK + '/api/market.php?q=' + enc('硬皮靴')); t = await st();
+ok(`正常時查價會存快取（寫 ${t.written - w0} 列）`, t.written - w0 >= 3);
+await post('records', { rows: rows(900000000, 1500), lastId: 0 }); t = await st();
+ok(`搬 1500 筆後等級 1（${t.written} 列）`, t.level === 1);
+w0 = t.written; const m = await fetch(WK + '/api/market.php?q=' + enc('長劍')); t = await st();
+ok(`省寫入：查價照常回應（${m.status}）、不存快取（寫 ${t.written - w0} 列）`, m.status === 200 && t.written - w0 === 0);
+const learn = await (await fetch(WK + '/cdn-cgi/handler/scheduled?cron=*/10+*+*+*+*')).status;
+await post('records', { rows: rows(900002000, 1000), lastId: 0 }); t = await st();
+ok(`再搬 1000 筆後等級 2（${t.written} 列）`, t.level === 2);
+w0 = t.written; await cron(); t = await st();
+ok(`等級 2：排程不收成交、不跑提醒（寫 ${t.written - w0} 列，只有記帳那 1 列）`, t.written - w0 <= 1);
+await post('records', { rows: rows(900004000, 1000), lastId: 0 });
+const r = await post('records', { rows: rows(900006000, 1000), lastId: 0 });
+ok(`超過搬資料上限就回 budget（${r.error}，已寫 ${r.written}）`, r.error === 'budget');
+const s = await fetch(WK + '/api/status.php'); ok(`額度快滿時狀態頁照常（${s.status}）`, s.status === 200);
+for (const [n, c] of checks) console.log((c ? '✓ ' : '✗ ') + n);
+console.log(`${checks.filter(c => c[1]).length} / ${checks.length} 通過`);
