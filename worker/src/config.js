@@ -26,6 +26,8 @@ export const CONFIG = {
   concurrency: 2,
   upstream_slots: 2,
   upstream_gap: 0.6,
+  upstream_burst: 8,      // 官方額度桶：最多連續幾次
+  upstream_refill: 4.1,   // 官方額度桶：幾秒補 1 次
   fetch_deadline: 40,
   item_img_per_min: 300,
   item_img_per_ip: 60,

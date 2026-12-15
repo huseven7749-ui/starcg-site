@@ -65,6 +65,7 @@ const notice = (txt, cls = '', ic = 'sparkle') => `<div class="notice ${cls}"><s
 // 查價失敗時的提示：錯誤原因＋重試＋「為什麼查不到？怎麼辦？」說明（連續失敗多次時提醒可能是官方維護）
 let failStreak = 0;
 function errBox(e, retry = true) {
+  if (e.status === 400 && e.message === 'search_too_broad') return notice(esc(T('mk.tooBroad')), 'bad', 'close');   // 官方拒絕這個關鍵字：重試沒用，請使用者打完整一點
   failStreak++;
   const msg = e.status === 429 ? '⏳ ' + T('mk.rateLimited') : T('mk.upstreamDown');
   const fixes = [1, 2, 3, 4].map(i => `<li>${esc(T('mk.errFix' + i))}</li>`).join('');

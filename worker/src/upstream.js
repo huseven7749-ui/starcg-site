@@ -49,6 +49,9 @@ export class Upstream extends DurableObject {
     };
     this.slotsFree = Math.max(1, this.cfg.upstream_slots);
     this.paceNext = 0;           // 全站下一個請求最早的時間（毫秒）
+    this.tok = this.cfg.upstream_burst; this.tokAt = Date.now();   // 官方給每個 IP 的額度桶（12/15 量到約每 4 秒補 1 次、最多存 8～9 次），自己先照著排隊
+    this.userFly = 0;            // 正在向官方抓資料的使用者查詢數：排程看到有人在查就讓路
+    this.broad = new Map();      // 官方說「範圍太大」的關鍵字 → 時間（1 小時內不再問官方）
     this.cooldownUntil = 0;      // 官方要求長時間等待時的冷卻（秒）
     this.budget = { m: 0, n: 0 };
     this.rl = new Map();         // IP → 最近一分鐘觸發抓取的時間
@@ -207,19 +210,32 @@ export class Upstream extends DurableObject {
     }
   }
   slotsRelease(n) { this.slotsFree = Math.min(this.cfg.upstream_slots, this.slotsFree + n); }
-  async pace(n, maxWaitSec) {
-    if (this.cfg.no_limits) return true;
+  /** 額度桶現在剩幾次 */
+  tokens() {
     const t = Date.now();
-    const start = Math.max(t, this.paceNext);
-    if (start - t > maxWaitSec * 1000) return false;
-    this.paceNext = start + this.cfg.upstream_gap * 1000 * n;
-    const wait = start - Date.now();
-    if (wait > 0) await sleep(wait);
-    return true;
+    this.tok = Math.min(this.cfg.upstream_burst, this.tok + (t - this.tokAt) / 1000 / this.cfg.upstream_refill);
+    this.tokAt = t;
+    return this.tok;
   }
-  async backoff(sec) {
+  /**
+   * 排隊等額度。keep：要留幾次給更急的人（使用者查詢的第 1 頁 0、後面的頁 1、排程 5），
+   * 所以排程不會把額度用光，大查詢也不會卡住別人的小查詢。等太久回 false。
+   */
+  async pace(n, maxWaitSec, keep = 0, bg = false) {
+    if (this.cfg.no_limits) return true;
+    const end = Date.now() + maxWaitSec * 1000;
+    while (true) {
+      const t = Date.now(), lack = n + keep - this.tokens();
+      const at = bg && this.userFly > 0 ? t + 250 : Math.max(t, this.paceNext, lack > 0 ? t + lack * this.cfg.upstream_refill * 1000 : 0);
+      if (at <= t) { this.tok -= n; this.paceNext = t + this.cfg.upstream_gap * 1000 * n; return true; }
+      if (t >= end || (!bg && at > end)) return false;
+      await sleep(Math.min(at - t, 400));
+    }
+  }
+  async backoff(sec, limited = true) {
     if (this.cfg.no_limits) { await sleep(sec * 1000); return; }
     this.paceNext = Math.max(this.paceNext, Date.now() + sec * 1000);
+    if (limited) this.tok = Math.min(this.tokens(), 1 - sec / this.cfg.upstream_refill);   // 429：桶空了，照官方說的秒數後才有 1 次（503 是官方整體忙，不影響額度）
   }
   cooldown() { return Math.max(0, this.cooldownUntil - now()); }
   cooldownSet(sec) { this.cooldownUntil = Math.max(this.cooldownUntil, now() + sec); this.kvSet('cooldown', String(this.cooldownUntil)); }
@@ -240,11 +256,18 @@ export class Upstream extends DurableObject {
     const one = async url => {
       if (rq.sub <= 0) { out[url] = { code: 0, body: null, err: 'subrequest budget exhausted' }; return; }
       rq.sub--;
+      const t0 = Date.now(), off = url.startsWith(cfg.upstream_market.split('/').slice(0, 3).join('/'));
+      const gap = this.lastUp ? t0 - this.lastUp : -1;
+      if (off) { this.lastUp = t0; this.upFly = (this.upFly || 0) + 1; }
+      const fly = this.upFly;
       try {
         const r = await fetch(url, { headers, redirect: 'follow', signal: AbortSignal.timeout((timeout ?? cfg.timeout) * 1000) });
         const bytes = new Uint8Array(await r.arrayBuffer());
         out[url] = { code: r.status, body: new TextDecoder().decode(bytes), bodyBytes: bytes, err: null };
-      } catch (e) { out[url] = { code: 0, body: null, err: String(e?.message || e) }; }
+        // 診斷用：只記來源（哪支 API）、距離上一個請求幾毫秒、狀態、官方的理由；不記查了什麼
+        if (off) console.log('UP ' + JSON.stringify({ v: 4, tok: Math.round(this.tok * 10) / 10, t: t0, k: rq.kind, gap, fly, c: r.status, ms: Date.now() - t0, ...(r.status === 200 ? {} : { sv: r.headers.get('server'), ra: r.headers.get('retry-after'), b: out[url].body.replace(/\s+/g, ' ').slice(0, 110) }) }));
+      } catch (e) { out[url] = { code: 0, body: null, err: String(e?.message || e) }; if (off) console.log('UP ' + JSON.stringify({ t: t0, k: rq.kind, gap, fly, c: 0, ms: Date.now() - t0, b: String(e?.message || e).slice(0, 80) })); }
+      finally { if (off) this.upFly--; }
     };
     const workers = Array.from({ length: Math.max(1, Math.min(concurrency ?? cfg.concurrency, queue.length)) }, async () => {
       while (queue.length) await one(queue.shift());
@@ -255,6 +278,11 @@ export class Upstream extends DurableObject {
 
   /** 抓一批頁面（PHP fetch_pages，規則與註解見 static/api/_market.php） */
   async fetchPages(rq, urlOf, pages) {
+    if (rq.bg) return this.fetchPagesRun(rq, urlOf, pages);
+    this.userFly++;
+    try { return await this.fetchPagesRun(rq, urlOf, pages); } finally { this.userFly--; }
+  }
+  async fetchPagesRun(rq, urlOf, pages) {
     rq.deadline ??= Date.now() + (rq.deadlineSec ?? this.cfg.fetch_deadline) * 1000;
     const got = {};
     let todo = [...pages];
@@ -265,10 +293,11 @@ export class Upstream extends DurableObject {
     for (let round_ = 0; round_ < 6 && todo.length; round_++) {
       if (!this.upstreamBudget(todo.length)) { this.ulogAdd('budget', 0, 'site page budget exhausted', ''); break; }
       const next = []; let limited = 0, waited = false;
-      for (let i = 0; i < todo.length; i += conc) {
-        const chunk = todo.slice(i, i + conc);
+      for (let i = 0; i < todo.length;) {
+        const chunk = todo.slice(i, i + (this.cfg.no_limits || this.tokens() >= 4 ? conc : 1));   // 額度不多時一次只送一個
+        i += chunk.length;
         const left = (rq.deadline - Date.now()) / 1000;
-        if (limited || left < 2 || !(await this.pace(chunk.length, Math.min(8, left - 2)))) { next.push(...chunk); continue; }
+        if (limited || left < 2 || !(await this.pace(chunk.length, left - 2, rq.bg ? 5 : chunk[0] > 1 ? 1 : 0, rq.bg))) { next.push(...chunk); continue; }
         const slots = await this.slotsAcquire(chunk.length, Math.min(8, left - 2));
         if (!slots && !this.cfg.no_limits) { next.push(...chunk); continue; }
         const urls = {};
@@ -276,7 +305,7 @@ export class Upstream extends DurableObject {
         let res;
         try { res = await this.httpMulti(rq, Object.values(urls), Math.max(1, Math.min(chunk.length, slots || 1))); }
         finally { this.slotsRelease(slots); }
-        let wait = 0;
+        let wait = 0, slow = false;
         for (const p of chunk) {
           const r = res[urls[p]] ?? null;
           const d = r && r.code === 200 ? parseJsonBody(r.body) : null;
@@ -284,12 +313,14 @@ export class Upstream extends DurableObject {
           next.push(p);
           const code = toInt(r?.code ?? 0);
           let j = null; try { j = JSON.parse(toStr(r?.body ?? '')); } catch {}
+          // 官方看過關鍵字後拒絕（例如 search_too_broad）：重試也一樣，直接停
+          if (code === 400 && j && typeof j.error === 'string') { rq.refused = j.error; this.ulogAdd(`round${round_}`, code, j.error, ''); return [got, todo]; }
           const after = toInt(j && typeof j === 'object' ? (j.retry_after ?? 0) : 0);
           if ((code === 429 || code === 503) && after > 5) limited = Math.max(limited, after);
-          else if (code === 429 || code === 503) wait = Math.max(wait, after || 2);
+          else if (code === 429 || code === 503) { wait = Math.max(wait, after || 2); slow ||= code === 429; }
           this.ulogAdd(`round${round_}`, code, toStr(r?.err ?? ''), toStr(r?.body ?? ''));
         }
-        if (wait) { await this.backoff(wait); conc = 1; waited = true; }
+        if (wait) { await this.backoff(wait, slow); conc = 1; waited = true; }
       }
       todo = next;
       if (limited) { this.cooldownSet(Math.min(120, limited)); break; }
@@ -302,7 +333,10 @@ export class Upstream extends DurableObject {
 
   /** 交給 market.js 的介面 */
   ctxFor(rq) {
-    return { cfg: this.cfg, dict: rq.dict, fetchPages: (u, p) => this.fetchPages(rq, u, p), learn: pairs => this.dictLearn(pairs) };
+    return { cfg: this.cfg, dict: rq.dict, fetchPages: (u, p) => this.fetchPages(rq, u, p), learn: pairs => this.dictLearn(pairs),
+      refused: () => rq.refused ?? null, clearRefused: () => { rq.refused = null; },
+      isBroad: k => now() - (this.broad.get(k) ?? 0) < 3600, setBroad: k => { if (this.broad.size > 500) this.broad.clear(); this.broad.set(k, now()); },
+      refuse: e => { rq.refused = e; } };
   }
 
   /** 有快取就用快取，沒有就抓（同查詢合併成一次抓取）（PHP cached_get） */
@@ -334,7 +368,14 @@ export class Upstream extends DurableObject {
           return d;
         })();
         this.inflight.set(ik, p);
-        try { res = await p; } finally { this.inflight.delete(ik); }
+        const done = p.finally(() => this.inflight.delete(ik));
+        // 有 30 分鐘內的舊結果、官方又慢：等 4 秒就先回舊的（畫面會標示幾分鐘前），新的在背景抓完存快取
+        if (cached && !fresh && checkRate && t - toInt(cached.fetchedAt) < 1800) {
+          const slow = Symbol();
+          const r = await Promise.race([done, sleep(4000).then(() => slow)]);
+          if (r === slow) { this.ctx.waitUntil(done.catch(() => null)); return [{ ...cached, cached: true, stale: true }, 200]; }
+          res = r;
+        } else res = await done;
       }
     }
     if (res) return [res, 200];
@@ -343,10 +384,12 @@ export class Upstream extends DurableObject {
       rq.retryAfter = 6; return [null, 503];
     }
     if (cached && t - toInt(cached.fetchedAt) < stale) return [{ ...cached, cached: true, stale: true }, 200];
+    if (rq.refused) return [null, 400];
     return [null, this.cooldown() > 0 ? 503 : 502];
   }
 
   failUpstream(req, rq, code) {
+    if (code === 400) return jsonOut(req, { ok: false, error: rq.refused }, 400);
     if (code === 503) return jsonOut(req, { ok: false, error: 'upstream busy', retryAfter: Math.max(3, this.cooldown(), rq.retryAfter ?? 0) }, 503);
     return fail(req, code === 429 ? 'too many requests, please wait a minute' : 'upstream unavailable', code === 429 ? 429 : 502);
   }
@@ -641,7 +684,8 @@ export class Upstream extends DurableObject {
   async route(req) {
     const url = new URL(req.url);
     const G = phpGet(url);
-    const rq = { ip: req.headers.get('x-client-ip') || '0.0.0.0', sub: this.cfg.subrequest_budget, deadline: null, dict: this.dict };
+    const rq = { ip: req.headers.get('x-client-ip') || '0.0.0.0', sub: this.cfg.subrequest_budget, deadline: null, dict: this.dict, kind: url.pathname, bg: url.pathname.startsWith('/cron/') };
+    if (rq.bg) rq.deadlineSec = 400;   // 排程不趕時間：讓路、放慢，但給足時間做完
     const lang = G.lang === 'ko' ? 'ko' : 'zh';
     const sfx = lang === 'ko' ? '|ko' : '';
     const cfg = this.cfg;

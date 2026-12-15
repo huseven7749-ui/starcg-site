@@ -103,6 +103,43 @@ export function dictKo(dict, zh) {
   return ko !== '' && core !== zh ? `[${ko}]` : ko;
 }
 
+/**
+ * 官方嫌韓文關鍵字範圍太大（連完整道具名都可能被拒）時，改用中韓對照換成中文關鍵字。
+ * 完整名稱對得到就用那個中文名；否則看對照裡所有符合的道具，中文名有沒有共同的一段（至少 2 個字）。
+ */
+export function zhTermForKo(dict, q) {
+  const b = stripBr(q);
+  if (b === '') return '';
+  const hit = toStr(dict.ko.get(b) ?? '');
+  if (hit !== '') return upstreamTerm(hit);
+  const names = [];
+  for (const [zh, ko] of dict.zh) if (stripBr(toStr(ko)).includes(b)) names.push(zh);
+  if (!names.length) return '';
+  const s = [...names.reduce((a, c) => (c.length < a.length ? c : a))];
+  for (let len = s.length; len >= 2; len--) for (let i = 0; i + len <= s.length; i++) {
+    const part = s.slice(i, i + len).join('');
+    if (names.every(n => n.includes(part))) return upstreamTerm(part);
+  }
+  return '';
+}
+const hasHangul = s => /\p{Script=Hangul}/u.test(s);
+/** 抓第 1 頁；韓文關鍵字被官方拒絕時換成中文關鍵字再抓一次。回傳 [第 1 頁的結果, 實際用的關鍵字, 有沒有換] */
+async function firstPage(x, kind, urlOf, term, q, lang) {
+  // 韓文名稱本來就有空格：整個詞組送出去（只切括號標點）。照中文的方式只送最長一段，範圍會變大而被官方拒絕
+  if (lang === 'ko' && hasHangul(q)) term = q.split(/[\[\]()（）【】［］<>《》「」『』:：,，·・\/+~～]+/u).map(s => s.trim()).filter(Boolean).sort((a, b) => mbLen(b) - mbLen(a))[0] ?? term;
+  const ko = lang === 'ko' && hasHangul(term), key = kind + '|' + term;
+  if (!(ko && x.isBroad?.(key))) {
+    const [first] = await x.fetchPages(p => urlOf(p, term), [1]);
+    if (first[1] || !ko || !x.refused?.()) return [first, term, false];
+    x.setBroad(key);
+  }
+  const alt = zhTermForKo(x.dict, q);
+  if (alt === '') { x.refuse('search_too_broad'); return [{}, term, false]; }
+  x.clearRefused();
+  const [first] = await x.fetchPages(p => urlOf(p, alt), [1]);
+  return [first, alt, true];
+}
+
 function koAllKnown(dict, pagesData) {
   for (const d of vals(pagesData)) {
     for (const its of vals(d.itemsByCd ?? [])) for (const it of vals(its)) {
@@ -129,10 +166,11 @@ const range = (a, b) => { const r = []; for (let i = a; i <= b; i++) r.push(i); 
 export async function marketFetch(x, q, type, exact, maxPagesOverride = null, lang = 'zh') {
   const { cfg, dict } = x;
   const t0 = Date.now();
-  const term = q === '' ? '' : upstreamTerm(q);
-  let upExact = exact && term === q;
-  let [first] = await x.fetchPages(p => marketUrl(cfg, type, upExact, p, term, lang), [1]);
+  const term0 = q === '' ? '' : upstreamTerm(q);
+  let upExact = exact && term0 === q;
+  let [first, term, swapped] = await firstPage(x, 'm', (p, w) => marketUrl(cfg, type, upExact && w === term0, p, w, lang), term0, q, lang);
   if (!first[1]) return null;
+  if (swapped) upExact = false;
   if (upExact && toInt(first[1].totalFiltered ?? 0) === 0) {
     upExact = false;
     [first] = await x.fetchPages(p => marketUrl(cfg, type, false, p, term, lang), [1]);
@@ -280,8 +318,7 @@ export async function marketFetch(x, q, type, exact, maxPagesOverride = null, la
 export async function historyFetch(x, q, type, pages, range_ = '30d', lang = 'zh') {
   const { cfg, dict } = x;
   const t0 = Date.now();
-  const hq = upstreamTerm(q);
-  const [first] = await x.fetchPages(p => historyUrl(cfg, type, p, hq, range_, lang), [1]);
+  const [first, hq] = await firstPage(x, 'h', (p, w) => historyUrl(cfg, type, p, w, range_, lang), upstreamTerm(q), q, lang);
   if (!first[1]) return null;
   const p1 = first[1];
   const perPage = Math.max(1, toInt(p1.perPage ?? 50));
