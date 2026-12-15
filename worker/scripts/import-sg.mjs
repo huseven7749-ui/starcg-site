@@ -71,7 +71,7 @@ if (args[0] === '--took') {   // --took <從幾點（台灣時間 ISO）> [到�
     console.log(t.length ? `${n}：${t.length} 筆 中位 ${q(.5).toFixed(1)}s 75% ${q(.75).toFixed(1)}s 90% ${q(.9).toFixed(1)}s 最慢 ${t.at(-1).toFixed(1)}s 不完整 ${x.filter(a => a[4] > 0).length}` : `${n}：無`); };
   if (!r.ok) { console.log('失敗', r.error); process.exit(1); }
   const R = r.rows.filter(a => a[1] >= from && a[1] < to), m = R.filter(a => a[0] === 'market');
-  show('查價', m); show('  1 頁', m.filter(a => a[3] + a[4] <= 1)); show('  2～4 頁', m.filter(a => a[3] + a[4] > 1 && a[3] + a[4] < 5)); show('  5 頁以上', m.filter(a => a[3] + a[4] >= 5)); show('成交紀錄', R.filter(a => a[0] === 'history'));
+  show('查價', m); show('  1 頁', m.filter(a => a[3] + a[4] <= 1)); show('  2～4 頁', m.filter(a => a[3] + a[4] > 1 && a[3] + a[4] < 5)); show('  5 頁以上', m.filter(a => a[3] + a[4] >= 5)); show('成交紀錄', R.filter(a => a[0] === 'history')); show('只查道具（價格提醒排程為主）', R.filter(a => a[0] === 'alert'));
   process.exit(0);
 }
 

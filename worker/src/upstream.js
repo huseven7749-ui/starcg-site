@@ -654,8 +654,8 @@ export class Upstream extends DurableObject {
       case 'took': {
         // 每筆快取的耗時（毫秒）、抓了幾頁、缺幾頁；不含查了什麼
         const out = [];
-        for (const r of this.sql.exec("SELECT ns, data FROM cache WHERE ns IN ('market', 'history') AND at >= ?", toInt(d)).toArray()) {
-          try { const d = JSON.parse(r.data); out.push([r.ns, d.fetchedAt, d.tookMs, d.pages?.fetched ?? 1, d.pages?.failed?.length ?? 0]); } catch {}
+        for (const r of this.sql.exec("SELECT k, ns, data FROM cache WHERE ns IN ('market', 'history') AND at >= ?", toInt(d)).toArray()) {
+          try { const d = JSON.parse(r.data); out.push([r.k.startsWith('market\u0000m|item|') ? 'alert' : r.ns, d.fetchedAt, d.tookMs, d.pages?.fetched ?? 1, d.pages?.failed?.length ?? 0]); } catch {}
         }
         return Response.json({ ok: true, rows: out });
       }
