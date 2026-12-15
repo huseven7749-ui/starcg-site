@@ -143,7 +143,7 @@ PHP 版（`php -S` 跑原本的 `dist/api`）和 Worker 版（`wrangler dev`）�
   - 價格提醒會員 9 位：6 位已綁裝置、5 位啟用中；5 位填了 Email、5 位填了 Discord。
   - 瀏覽統計：總瀏覽 46,571、訪客 1,773，共 59 天。
   - 站長金鑰已從 `admin.key` 設成 secret，沒有顯示。用它登入站長功能回 200、會員 9 位；用錯的金鑰回 wrong key。
-- **有 5 位會員用 Email**：切換前要接 Resend。使用者要註冊 Resend 免費帳號，自己執行 `wrangler secret put RESEND_API_KEY`；【菲律賓】分部要在 starcg.online 的 DNS 加 Resend 的 SPF、DKIM。沒接的話，這 5 位只收得到 Discord（有填的話）。
+- ~~有 5 位會員用 Email，切換前要接 Resend~~：不用了，改成只發 Discord（見下面「價格提醒停止 Email」）。
 - 切換當天要再下載一次 `cache.zip`，做正式搬移，步驟一樣。
 - **SiteGround 的 GitHub Actions**：切換當天才停用（見下面 S5 清單），現在不動，SiteGround 照常部署。
 
@@ -174,7 +174,7 @@ PHP 版（`php -S` 跑原本的 `dist/api`）和 Worker 版（`wrangler dev`）�
 - 寫到 7.5 萬列（記帳最壞一天少算約 1.9 萬列，所以留這麼多空間）：連收成交、價格提醒排程也先停，台灣 08:00 自動恢復。恢復後最多往回補 20 頁成交，停太久的話中間那段會缺，只影響每日動態的統計。
 - 搬資料寫到 4 萬列就停，回「budget」。`import-sg.mjs` 會說明天再跑同一個指令，已搬的會略過。
 - 本機測試 `sh worker/test/guard-test.sh` 9/9 通過：三段都會啟動，額度快滿時查價、狀態頁照常回應。
-- 注意：10 萬列是整個 Cloudflare 帳號共用的。這個帳號如果還有別的網站用 Durable Object，會一起算。
+- 10 萬列是整個 Cloudflare 帳號共用的。總主控 12/15 查過：ph-sites、tw-sites 的 wrangler 設定都沒有用 Durable Object，目前只有 starcg 在用。
 
 **讀取**
 - 上限每天 500 萬列。
@@ -208,8 +208,10 @@ PHP 版（`php -S` 跑原本的 `dist/api`）和 Worker 版（`wrangler dev`）�
 - 停止通知信：`tools/one-off/email-stop-notice.php`，內文和核准稿一字不差。
   - 用 SiteGround 網站原本的寄信函式和寄件人 `noreply@starcg.online`，一人一封，互相看不到地址。
   - 放在 `public_html` 外面，用一次性的 Cron Job 執行，不 push、不動正式站的檔案。
-  - 先不帶參數跑一次（只數人數），總主控說「寄」之後才帶 `send` 跑。寄過會留 `done.flag`，重跑不會再寄。
-  - 只回報封數。成功是指主機收下信，不代表一定進收件匣。
+  - **已寄出（12/15 17:02，總主控執行）：成功 3 封、失敗 0 封。** 信裡寫的停止日期是 12/22。
+  - 正式站名單去重後是 3 個信箱，和先前統計的 5 筆會員設定對不上，推測是同一個信箱綁了多個開通碼，沒有逐筆核對。
+  - 成功是指主機收下信，不代表一定進收件匣。
+  - SiteGround 上的 notice 資料夾（寄信程式、`done.flag`、`result.txt`）留著當紀錄，切換時不用搬。
 
 ### 市場道具名稱每週更新
 - GitHub Actions「更新市場名稱」每週一照常跑，把新名稱 commit 到 main（12/14 的 `7522c44` 已併進 `cf-worker`）。
@@ -219,25 +221,39 @@ PHP 版（`php -S` 跑原本的 `dist/api`）和 Worker 版（`wrangler dev`）�
 
 ### S5 切換清單（目標 2026-12-22；切換用的改動在本機分支 `cf-cutover`，還沒合併）
 **切換前**
-1. 停止 Email 的通知信寄出（等總主控說「寄」）。
+1. ~~停止 Email 的通知信寄出~~：**完成**（12/15 17:02，成功 3 封、失敗 0 封）。
 2. 12/21 看 `node worker/scripts/import-sg.mjs --status`：today.written 要在 5 萬以內。
 
+**分工**：SiteGround 的登入由使用者做。登入後的操作（改檔名、下載 `cache.zip`、刪 DNS 記錄）由總主控做。搬資料、部署、檢查由 Claude 做。
+
+**切換當天要停的是什麼**
+- SiteGround 的 Cron Jobs 頁面本來就是空的（總主控 12/15 看過），沒有排程可以關。
+- 看程式碼，SiteGround 上會自己跑價格提醒的只有 `public_html/api/stats.php`：有人開著網頁時，瀏覽器會呼叫它；距離上次滿 10 分鐘，它就順便收成交、檢查價格提醒、學韓文名。
+- GitHub Actions 不會跑價格提醒。「Deploy to SiteGround」只上傳檔案、同步圖鑑、清快取；「更新市場名稱」只更新名稱。
+- `cron/ingest.php`、`cron/alerts.php` 也會跑提醒，但只能從主機的指令列執行，從網址打不開，現在沒有人叫它們。
+- 所以真正要停的是 `stats.php`。只換 DNS 不夠：DNS 還沒更新的人開舊站，仍會觸發提醒，會員可能收到兩次。
+- 另外要停「Deploy to SiteGround」：它每天台灣 00:10 和每次推 main 都會跑，會把改名的 `stats.php` 放回去。第 6 步推上 GitHub 之後就不再跑。
+
 **切換當天（照順序）**
-1. 使用者在 SiteGround 關掉 Cron Jobs。要最先做，減少兩邊都發提醒。SiteGround 版在有人開網頁時也會順便檢查提醒（`stats.php`），所以要等 DNS 都換過來才會完全停，這段時間會員偶爾可能收到兩次。從下載 zip 到切換完成之間，會員改的設定不會帶過去，所以要連著做。
-2. 使用者下載 `cache.zip`，然後：
+1. 停掉 SiteGround 的價格提醒：
+   - 確認 Cron Jobs 頁面仍是空的。
+   - 在 File Manager 把 `public_html/api/stats.php` 改名成 `stats.php.off`。舊站的查價照常，只是頁面上的瀏覽人數會暫時不顯示。
+   - 等 5 分鐘再做下一步，讓正在跑的那一輪跑完。
+   - 從這裡到第 4 步完成之前，兩邊都不發價格提醒，所以要連著做。
+2. 總主控下載 `cache.zip`（下載之後會員在舊站改的設定不會帶過去），然後：
    - `node worker/scripts/import-sg.mjs <解壓後的 cache> --days 14`：成交只補差額，會員、統計、對照照新的覆蓋。
    - `node worker/scripts/import-sg.mjs --admin-key <同一個資料夾>`
-3. 【菲律賓】分部刪掉 starcg.online、www 指向 SiteGround 的 A／CNAME 記錄，先把原值記下來（要退回時用）。MX、SPF、DKIM、DMARC、google-site-verification 不能動。
+3. 總主控刪掉 starcg.online、www 指向 SiteGround 的 A／CNAME 記錄，先把原值記下來（要退回時用）。MX、SPF、DKIM、DMARC、google-site-verification 不能動。
 4. 緊接著合併 `cf-cutover`，執行 `node worker/scripts/deploy.mjs`。第 3 步做完到這步完成之間網站會打不開，所以兩步要約好時間連著做。這次部署會：
    - 讓 Cloudflare 自動建 starcg.online、www 的記錄，指到 Worker。
    - 打開價格提醒（`ALERTS_ENABLED = "1"`）。
    - 把 SiteGround 部署流程移到 `.github/workflows-archive/`，不再執行但留作備份；`market-names.yml` 不再觸發部署。
 5. 檢查：首頁、查價、韓文站、`/api/status.php`、http 和 www 轉址；價格提醒設定頁沒有 Email 欄位、測試通知發得到 Discord；站長頁能登入；`/api/market-names.php` 的標頭 X-Names-Source 是 github。
-6. 推上 GitHub：要總主控同意才 push。推之前先合併 origin/main（每週名稱更新會自己 commit）。當天就要推，不然別人推 main 還是會部署到 SiteGround。推完到 Actions 手動跑一次「更新市場名稱」，確認沒有再觸發部署。
+6. 推上 GitHub：要總主控同意才 push。推之前先合併 origin/main（每週名稱更新會自己 commit）。當天晚上就要推（台灣隔天 00:10 之前），不然 SiteGround 部署會再跑一次，把 `stats.php` 放回去，舊站又會發提醒。推完到 Actions 手動跑一次「更新市場名稱」，確認沒有再觸發部署。
 7. 執行 `node worker/scripts/import-sg.mjs --remove`，刪掉搬資料金鑰；刪掉 `cache.zip` 和解壓的資料夾。
 8. 這一天別做其他大量寫入。萬一真的寫多了，Worker 會自己先停次要的寫入，不會停擺。
 
-**要退回 SiteGround 時**：請【菲律賓】把第 3 步記下的 A／CNAME 記錄改回去，再開回 Cron Jobs。SiteGround 的檔案和資料在 2027-01-01 到期前都不刪。
+**要退回 SiteGround 時**：先把 `worker/wrangler.toml` 的 `ALERTS_ENABLED` 改回 `"0"`、拿掉 `routes` 後部署，並在 Cloudflare 後台確認這個 Worker 的 starcg.online、www 兩個自訂網域已刪除（還在就手動刪）。再由總主控把第 3 步記下的 A／CNAME 記錄加回去，最後把 `stats.php.off` 改回 `stats.php`，價格提醒就會恢復。SiteGround 的檔案和資料在 2027-01-01 到期前都不刪。
 
 ## 一、盤點
 
@@ -393,7 +409,7 @@ Cron Triggers：每 10 分鐘（收成交＋價格提醒＋學韓文）、每天
 | 12/17–18 | **S4** 價格提醒、搬資料工作、新部署流程；workers.dev 上整站可用 | Claude |
 | 12/19–20 | **S5 前半**：並行比對、修正。使用者照【菲律賓】分部的指示到 Namecheap 改 nameserver（zone 照抄、還是指向 SiteGround，網站不受影響） | Claude＋使用者 |
 | 12/21（日） | 彩排：搬資料工作完整跑一次，核對筆數 | Claude |
-| **12/22（二）** | **切換**：①最後一次同步資料 → ②使用者在 SiteGround 停掉 Cron Jobs（避免兩邊重複發價格提醒）→ ③Worker 綁上 starcg.online（會改到 DNS 記錄，和總主控／【菲律賓】分部約好時間）→ ④上線檢查 | Claude＋使用者＋【菲律賓】 |
+| **12/22（二）** | **切換**：①停掉 SiteGround 的 `stats.php`，最後一次同步資料 → ②刪掉舊 DNS 記錄 → ③Worker 綁上 starcg.online → ④上線檢查。詳細順序以上面的「S5 切換清單」為準 | Claude＋總主控＋使用者（只登入 SiteGround） |
 | 12/23–27 | 觀察 429 次數、額度用量、價格提醒是否準時；有問題就修 | Claude |
 | 12/28（一） | 確認完成。停用 deploy.yml 裡的 SiteGround 部分，下載 SiteGround 全站最後備份 | Claude＋使用者 |
 | 12/31 前 | 確認備份完整，刪除 `SG_*` Secrets | 使用者 |
@@ -420,10 +436,10 @@ Cron Triggers：每 10 分鐘（收成交＋價格提醒＋學韓文）、每天
 
 1. **同意本計畫**（免費方案為主，超出時才另外問要不要 Workers Paid）。
 2. ~~建立 Cloudflare API Token~~：12/13 總主控決定不建，改用本機 wrangler 部署。
-3. **從 SiteGround 下載 `cache` 資料夾**（步驟在共用筆記 `starcg-sg-download-steps.md`）：現在一次試搬，切換當天再一次。
-3-1. （只有在有會員用 Email 時）註冊 Resend 免費帳號，自己在這台電腦執行 `npx wrangler secret put RESEND_API_KEY`（在 `worker/` 底下），把 key 貼進去。**不要貼在對話裡。**
+3. ~~從 SiteGround 下載 `cache` 資料夾~~：改由總主控下載，使用者只要登入 SiteGround。
+3-1. ~~註冊 Resend~~：不用了，價格提醒只發 Discord。
 4. 照【菲律賓】分部的指示，到 Namecheap 改 nameserver。
-5. 切換當天，到 SiteGround Site Tools → Devs → Cron Jobs 停掉排程。
+5. 切換當天登入 SiteGround，其餘由總主控操作。（原本的「停掉 Cron Jobs」不用做，那一頁本來就是空的。）
 6. 12/28 確認新站正常後，下載 SiteGround 最後備份，之後就不用管它。
 
 ---
@@ -433,5 +449,5 @@ Cron Triggers：每 10 分鐘（收成交＋價格提醒＋學韓文）、每天
 - 官方市場和攻略網會不會擋 Worker，限流算法會不會變（S1 實測）。
 - `members.json` 裡有幾位會員用 Email、`config.local.php` 有哪些鍵、`img/items/` 有幾張、`records/` 有幾筆（S1 用一次性工作只看數量）。
 - starcg.online 在 SiteGround 上有沒有**信箱**。有的話，搬家後要另外處理（Cloudflare Email Routing 可以免費轉寄），要問總主控。
-- 舊站 **cg-hoshino.online 的 301 轉址**（`old-site-redirect.htaccess`）如果也放在 SiteGround，1/1 之後就會失效，舊網址的排名也會跟著不見。它不在這次的三個站裡，要請總主控決定（例如在 Cloudflare 用免費的轉址規則接手）。
+- ~~舊站 cg-hoshino.online 的 301 轉址~~：不用處理。總主控 12/15 查 DNS，這個網域已經不存在（NXDOMAIN）。
 - 同一個 Cloudflare 帳號的 Cron Trigger 總共 5 個，要和【菲律賓】分部的站一起算。
