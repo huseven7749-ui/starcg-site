@@ -611,7 +611,9 @@ export class Upstream extends DurableObject {
         // 只回數量，不回內容
         const all = this.alerts.read();
         const ms = Object.values(all);
-        const rc = this.sql.exec('SELECT MIN(day) AS a, MAX(day) AS b, MAX(id) AS m FROM records').toArray()[0];   // 不數總筆數：COUNT(*) 會讀全部的列
+        // 分開問才會走索引、各讀 1 列；寫在同一句（MIN＋MAX）會把整張表掃過一遍（26 萬列）
+        const one = q => this.sql.exec(q).toArray()[0] ?? {};
+        const rc = { a: one('SELECT MIN(day) AS v FROM records').v, b: one('SELECT MAX(day) AS v FROM records').v, m: one('SELECT MAX(id) AS v FROM records').v };
         return Response.json({ ok: true, today: { day: this.meter.day, written: this.meter.w, read: this.meter.r, level: this.writeLevel() }, dict: { ids: this.dict.ids.size, ko: this.dict.ko.size, zh: this.dict.zh.size }, hot: this.hot.size,
           records: { from: rc.a, to: rc.b, maxId: rc.m, lastId: toInt(JSON.parse(this.kvGet('records-state') || '{}').lastId) },
           members: { n: ms.length, bound: ms.filter(m => m.token).length, enabled: ms.filter(m => m.enabled && m.token && !m.revoked).length,
