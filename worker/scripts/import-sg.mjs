@@ -3,7 +3,9 @@
 //
 // 用法（在 worker/ 底下）：
 //   node scripts/import-sg.mjs --setup                 產生一次性的搬資料金鑰，存到 worker/.import-key，並設成 Worker secret IMPORT_KEY（不印出）
-//   node scripts/import-sg.mjs <cache 資料夾> [網址]     搬資料（網址預設 https://starcg.tseklegit.workers.dev）
+//   node scripts/import-sg.mjs <cache 資料夾> [網址] [--days N]   搬資料（網址預設 https://starcg.tseklegit.workers.dev）
+//        --days N：成交只搬最近 N 天（切換當天用 --days 14 補差額就好：Worker 自己的排程一直在收，只缺停擺那幾小時）
+//        每天的寫入額度：Worker 寫到 4 萬列就回「budget」，這裡會停下來，明天再跑同一個指令接著搬（重搬不會重複）
 //   node scripts/import-sg.mjs --status [網址]          只看 Worker 上現在有多少資料
 //   node scripts/import-sg.mjs --admin-key <cache 資料夾>   把 alerts/admin.key 設成 Worker secret ALERT_ADMIN_KEY（不印出）
 //   node scripts/import-sg.mjs --remove                搬完後刪掉 Worker secret IMPORT_KEY 和本機的 .import-key
@@ -62,6 +64,8 @@ async function status(base) {
 
 if (args[0] === '--status') { await status(args[1] || DEFAULT_BASE); process.exit(0); }
 
+const di = args.indexOf('--days');
+const DAYS = di >= 0 ? Number(args.splice(di, 2)[1]) : 0;
 const dir = args[0];
 const base = args[1] || DEFAULT_BASE;
 if (!dir || !existsSync(dir)) { console.log('找不到 cache 資料夾：' + dir); process.exit(1); }
@@ -88,23 +92,26 @@ else console.log('熱門搜尋：沒有 hot.json，略過');
 const rdir = join(dir, 'records');
 if (existsSync(rdir)) {
   const state = readJson(join(rdir, 'state.json')) ?? {};
-  const files = readdirSync(rdir).filter(f => /^\d{4}-\d\d-\d\d\.ndjson$/.test(f)).sort();
+  const since = DAYS > 0 ? new Date(Date.now() + 8 * 3600e3 - (DAYS - 1) * 86400e3).toISOString().slice(0, 10) : '';
+  const files = readdirSync(rdir).filter(f => /^\d{4}-\d\d-\d\d\.ndjson$/.test(f) && f.slice(0, 10) >= since).sort();
+  let stopped = false;
   let rows = [], total = 0, added = 0, bad = 0;
   const flush = async () => {
-    if (!rows.length) return;
+    if (!rows.length || stopped) { rows = []; return; }
     const r = await post(base, 'records', { rows, lastId: Number(state.lastId) || 0 });
-    if (!r.ok) console.log('  一批失敗：', JSON.stringify(r));
+    if (r.error === 'budget') { stopped = true; console.log(`  今天的寫入額度用到 ${r.written} 列，先停。明天台灣 08:00 以後再執行同一個指令，會接著搬（已搬的會略過）`); }
+    else if (!r.ok) console.log('  一批失敗：', JSON.stringify(r));
     added += r.added || 0; rows = [];
   };
   for (const f of files) {
     for (const line of readFileSync(join(rdir, f), 'utf8').split('\n')) {
       if (!line.trim()) continue;
       try { const r = JSON.parse(line); if (Array.isArray(r) && r.length >= 6) { rows.push(r); total++; } else bad++; } catch { bad++; }
-      if (rows.length >= 3000) await flush();
+      if (rows.length >= 1000) await flush();
     }
   }
   await flush();
-  console.log(`成交紀錄：${files.length} 天（${files[0] ?? '-'}～${files.at(-1) ?? '-'}），讀到 ${total} 筆，新增 ${added} 筆，壞掉的行 ${bad}，SiteGround 最新 id ${state.lastId ?? '-'}`);
+  console.log(`成交紀錄${stopped ? '（沒搬完）' : ''}：${files.length} 天（${files[0] ?? '-'}～${files.at(-1) ?? '-'}），讀到 ${total} 筆，新增 ${added} 筆，壞掉的行 ${bad}，SiteGround 最新 id ${state.lastId ?? '-'}`);
 } else console.log('成交紀錄：沒有 records/，略過');
 
 // 5. 價格提醒會員（只印人數）

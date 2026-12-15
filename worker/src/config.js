@@ -8,6 +8,10 @@ export const CONFIG = {
   referer: 'https://member.starcg.net/market.php',
   user_agent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0 Safari/537.36 StarCGTools/1.0 (+https://starcg.online)',
 
+  // Durable Object 免費版每天（00:00 UTC 重置）最多寫 10 萬列，用完整個 DO 停擺（12/13 試搬時發生過）。自己記帳，超過就先停次要的寫入：
+  write_soft: 60000,    // 超過：不存查價快取、熱門搜尋、中韓對照、失敗紀錄，不跑學韓文（查價照樣能用，只是每次都向官方抓）
+  write_hard: 85000,    // 超過：連成交紀錄、價格提醒排程都先停（明天 08:00 自動恢復）
+  write_import: 40000,  // 搬資料：今天寫到這裡就停，剩下的明天再搬
   market_ttl: 120,
   history_ttl: 600,
   fresh_min_age: 20,

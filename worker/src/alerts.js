@@ -34,8 +34,6 @@ function normCode(c) {
   return c.length === 12 ? c.slice(0, 4) + '-' + c.slice(4, 8) + '-' + c.slice(8, 12) : '';
 }
 export const validWebhook = u => /^https:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/api\/webhooks\/\d{5,30}\/[\w-]{20,120}$/.test(u);
-// PHP FILTER_VALIDATE_EMAIL 的近似：本地部分不含空白和 @，網域至少一個點、每段英數字與連字號
-const validEmail = e => e.length <= 254 && /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$/.test(e) && !/\.\.|^\.|\.@/.test(e);
 const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 const numFmt = n => Math.round(Number(n)).toLocaleString('en-US');
 
@@ -65,7 +63,7 @@ function sync(all) {
 export const alertsKey = it => normName(toStr(it?.n ?? '')) + (it?.x ? '|=' : '');
 
 function pub(m) {
-  return { label: toStr(m.label ?? ''), items: m.items ?? [], discord: toStr(m.discord ?? ''), email: toStr(m.email ?? ''),
+  return { label: toStr(m.label ?? ''), items: m.items ?? [], discord: toStr(m.discord ?? ''),
     enabled: !!m.enabled, last: m.last ?? [], checkedAt: toInt(m.checkedAt ?? 0), boundAt: toInt(m.boundAt ?? 0) };
 }
 
@@ -102,21 +100,10 @@ export class Alerts {
       return r.status >= 200 && r.status < 300;
     } catch { return false; }
   }
-  /** 寄 Email：PHP 用主機的 mail()，這裡改用 Resend（要設 Worker secret RESEND_API_KEY，沒設就不寄） */
-  async sendMail(to, title, text) {
-    const key = this.o.env.RESEND_API_KEY;
-    if (!key || !validEmail(to)) return false;
-    const from = this.o.cfg.alerts_mail_from || 'noreply@starcg.online';
-    try {
-      const r = await fetch('https://api.resend.com/emails', { method: 'POST', headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ from: `魔力寶貝小工具 <${from}>`, to: [to], subject: title, text }), signal: AbortSignal.timeout(10000) });
-      return r.status >= 200 && r.status < 300;
-    } catch { return false; }
-  }
+  /** 只發 Discord（使用者 2026-12-13 決定停止 Email 通知）；會員資料裡舊的 email 不寄、也不回給前端，站長管理頁可以清掉 */
   async notify(m, title, text, link = '') {
     const ok = [];
     if (m.discord && await this.sendDiscord(toStr(m.discord), title, text + (link ? '\n' + link : ''), link)) ok.push('discord');
-    if (m.email && await this.sendMail(toStr(m.email), title, text + (link ? '\n\n' + link : '') + '\n\n— starcg.online 價格提醒（到網站的「價格提醒」頁可以修改或停用）')) ok.push('email');
     return ok;
   }
 
@@ -126,7 +113,7 @@ export class Alerts {
     const want = new Map();
     for (const m of Object.values(all)) {
       if (m.revoked || !m.enabled || !m.token) continue;
-      if (!m.discord && !m.email) continue;
+      if (!m.discord) continue;   // 只填 Email 的不用抓價
       for (const it of (m.items ?? [])) if ((it?.n ?? '') !== '') want.set(alertsKey(it), [normName(toStr(it.n)), !!it.x]);
     }
     if (!want.size) return '價格提醒：沒有啟用中的提醒';
@@ -151,7 +138,7 @@ export class Alerts {
     const site = (this.o.cfg.site_url || 'https://starcg.online').replace(/\/+$/, '');
     const jobs = [];
     for (const [k, m] of Object.entries(all)) {
-      if (m.revoked || !m.enabled || !m.token) continue;
+      if (m.revoked || !m.enabled || !m.token || !m.discord) continue;
       for (const it of (m.items ?? [])) {
         const n = normName(toStr(it?.n ?? '')), c = toInt(it?.c ?? 0), max = toInt(it?.max ?? 0);
         if (n === '' || max <= 0) continue;
@@ -273,14 +260,12 @@ export class Alerts {
         items.push({ n, max: Math.min(max, 2000000000), c, x: it?.x ? 1 : 0 });
       }
       const discord = phpTrim(toStr(inp.discord ?? ''));
-      const email = phpTrim(toStr(inp.email ?? ''));
       if (discord !== '' && !validWebhook(discord)) return fail(req, 'bad webhook', 400);
-      if (email !== '' && !validEmail(email)) return fail(req, 'bad email', 400);
       const enabled = !!inp.enabled;
       this.mutate(all => {
         const m = all[id];
         if (!m) return [all, false];
-        m.items = items; m.discord = discord; m.email = mbSub(email, 0, 120); m.enabled = enabled;
+        m.items = items; m.discord = discord; m.enabled = enabled;
         // 改了商品就清掉舊的「已通知」紀錄，讓新設定立刻生效
         const keep = new Set(items.map(x => alertsKey(x) + '|' + x.c));
         const sent = {};
@@ -293,7 +278,7 @@ export class Alerts {
 
     if (action === 'test') {
       const m = all[id];
-      if (!m.discord && !m.email) return fail(req, 'no channel', 400);
+      if (!m.discord) return fail(req, 'no channel', 400);
       const okRate = this.mutate(all => {
         const t = now();
         const arr = (Array.isArray(all[id].testAt) ? all[id].testAt : []).filter(x => Number.isInteger(x) && t - x < 3600);

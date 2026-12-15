@@ -1,6 +1,6 @@
-// 價格提醒（會員功能）：開通碼綁定這台裝置 → 設定最多 3 個商品的目標價 → 伺服器每 10 分鐘檢查，低於目標價就發 Discord／Email
+// 價格提醒（會員功能）：開通碼綁定這台裝置 → 設定最多 3 個商品的目標價 → 伺服器每 10 分鐘檢查，低於目標價就發 Discord
 // 站長管理：網址加上 #admin，輸入站長金鑰後可以產生開通碼、解除裝置綁定、停用、清除會員填的 Email
-import { $, T, esc, fmt, store, toast, copy, BASE, LANG, PREVIEW, api, normName, debounce, kn } from './core.js';
+import { $, T, esc, fmt, store, toast, copy, BASE, LANG, PREVIEW, api, normName, debounce, kn, fetchMarketNames } from './core.js';
 import { loadCatalog, CRYSTALS } from './catalog.js';
 
 const MAX = 3, TOKEN_KEY = 'sc.alertToken', DEV_KEY = 'sc.alertDev';
@@ -48,7 +48,7 @@ function renderMe() {
   const items = [...(ME.items || [])];
   while (items.length < MAX) items.push({ n: '', max: 0, c: 0, x: 0 });
   $('#al-items').innerHTML = items.slice(0, MAX).map(itemRow).join('');
-  $('#al-discord').value = ME.discord || ''; $('#al-email').value = ME.email || '';
+  $('#al-discord').value = ME.discord || '';
   $('#al-enabled').checked = !!ME.enabled;
   $('#al-status').textContent = T('al.status', { t: ago(ME.checkedAt) }) + (ME.label ? `　${ME.label}` : '');
 }
@@ -57,7 +57,7 @@ function readForm() {
     n: r.querySelector('[data-k=n]').value.trim(), max: Math.round(Number(r.querySelector('[data-k=max]').value) || 0), c: Number(r.querySelector('[data-k=c]').value) ? 1 : 0,
     x: r.querySelector('[data-k=x]').checked ? 1 : 0,
   })).filter(x => x.n && x.max > 0);
-  return { items, discord: $('#al-discord').value.trim(), email: $('#al-email').value.trim(), enabled: $('#al-enabled').checked };
+  return { items, discord: $('#al-discord').value.trim(), enabled: $('#al-enabled').checked };
 }
 async function loadMe() {
   const token = store.get(TOKEN_KEY, '');
@@ -79,7 +79,7 @@ function bindMember() {
   });
   $('#al-save').addEventListener('click', async () => {
     const f = readForm();
-    if (f.enabled && !f.discord && !f.email) { say('#al-msg', T('al.err.no_channel')); return; }
+    if (f.enabled && !f.discord) { say('#al-msg', T('al.err.no_channel')); return; }
     say('#al-msg', T('al.working'));
     try { ME = (await call('save', { token: store.get(TOKEN_KEY, ''), ...f })).me; renderMe(); say('#al-msg', T('al.saved'), true); }
     catch (err) { say('#al-msg', errText(err)); }
@@ -152,7 +152,7 @@ async function names() {
     for (const list of Object.values(d.cats || {})) for (const it of list) { set.add(it.n); for (const [m] of it.m || []) set.add(m.replace(/^[一二三四五六七八九十]+級/, '')); }
   } catch { /* 忽略 */ }
   // 市場上實際出現過的名稱（例如「寵物再生藥劑」「一包生命藥(400)」）
-  try { (await fetch(BASE + 'data/market-names.json', { cache: 'no-cache' }).then(r => r.json())).items.forEach(n => set.add(n)); } catch { /* 忽略 */ }
+  try { (await fetchMarketNames()).items.forEach(n => set.add(n)); } catch { /* 忽略 */ }
   NAMES = [...set];
   return NAMES;
 }

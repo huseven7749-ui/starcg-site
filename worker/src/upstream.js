@@ -33,7 +33,20 @@ export class Upstream extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     this.cfg = cfgFrom(env);
-    this.sql = ctx.storage.sql;
+    // 包一層 sql：每次執行都記下寫了幾列、讀了幾列（免費版每天的上限是算列數）
+    const raw = ctx.storage.sql, meter = this.meter = { day: '', w: 0, r: 0, savedW: 0 };
+    const roll = () => { const d = new Date().toISOString().slice(0, 10); if (meter.day !== d) { meter.day = d; meter.w = 0; meter.r = 0; meter.savedW = 0; } };
+    this.sql = {
+      exec(q, ...a) {
+        roll();
+        const c = raw.exec(q, ...a);
+        meter.w += c.rowsWritten; meter.r += c.rowsRead;
+        return {
+          get rowsWritten() { return c.rowsWritten; },
+          toArray() { const b = c.rowsRead, out = c.toArray(); meter.r += c.rowsRead - b; return out; },
+        };
+      },
+    };
     this.slotsFree = Math.max(1, this.cfg.upstream_slots);
     this.paceNext = 0;           // 全站下一個請求最早的時間（毫秒）
     this.cooldownUntil = 0;      // 官方要求長時間等待時的冷卻（秒）
@@ -49,6 +62,9 @@ export class Upstream extends DurableObject {
       for (const s of SCHEMA.split(';').map(x => x.trim()).filter(Boolean)) { try { this.sql.exec(s); } catch (e) { console.log('schema', String(e)); } }
       this.loadDict();
       this.loadHot();
+      // 這個 DO 今天已經寫了幾列（上次存的；DO 被系統收掉再叫醒時接著算）
+      try { const m = JSON.parse(this.kvGet('meter') || '{}'); const d = new Date().toISOString().slice(0, 10);
+        if (m.day === d) { this.meter.day = d; this.meter.w = Math.max(this.meter.w, toInt(m.w)); this.meter.r = Math.max(this.meter.r, toInt(m.r)); } } catch {}
       const lg = this.kvGet('upstream-log');
       this.ulog = lg ? JSON.parse(lg) : [];
       const cd = this.kvGet('cooldown');
@@ -58,6 +74,14 @@ export class Upstream extends DurableObject {
 
   kvGet(k) { const r = this.sql.exec('SELECT v FROM kv WHERE k = ?', k).toArray(); return r.length ? r[0].v : null; }
   /** 寫入失敗（例如免費版每天寫入列數用完）只記 log、不讓整個請求失敗：查價照樣能用，只是這次沒存起來 */
+  /** 今天寫入用到哪一級：0 正常、1 省著用（停次要寫入）、2 只留必要的 */
+  writeLevel() { const w = this.meter.w; return w >= this.cfg.write_hard ? 2 : w >= this.cfg.write_soft ? 1 : 0; }
+  /** 把今天的讀寫列數存起來：每個請求結束時，多寫了 20 列以上就存（存一次算 1 列）。DO 閒置會被收掉，沒存的會少算，所以不能隔太久 */
+  meterSave(force = false) {
+    if (!force && this.meter.w - this.meter.savedW < 20) return;
+    this.meter.savedW = this.meter.w;
+    this.kvSet('meter', JSON.stringify({ day: this.meter.day, w: this.meter.w, r: this.meter.r }));
+  }
   kvSet(k, v) {
     try { this.sql.exec('INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v', k, v); return true; }
     catch (e) { console.log('kv write failed', k, String(e)); return false; }
@@ -78,7 +102,7 @@ export class Upstream extends DurableObject {
     this.dict = d;
     if (!ok && (d.ids.size || d.ko.size || d.zh.size)) this.dictSave();   // 舊表轉成一列，之後醒來只讀這一列
   }
-  dictSave() { this.kvSet('dict', JSON.stringify({ ids: [...this.dict.ids], ko: [...this.dict.ko], zh: [...this.dict.zh] })); }
+  dictSave() { if (this.writeLevel() >= 1) return; this.kvSet('dict', JSON.stringify({ ids: [...this.dict.ids], ko: [...this.dict.ko], zh: [...this.dict.zh] })); }
   dictPut(kind, k, v) {
     // 寫入時才複製（copy-on-write）：已經開始的請求手上還是舊的那份，和 PHP 每個請求只讀一次 ko.json 的行為一樣
     if (!this.dictOwned) { this.dict = { ids: new Map(this.dict.ids), ko: new Map(this.dict.ko), zh: new Map(this.dict.zh) }; this.dictOwned = true; }
@@ -117,7 +141,8 @@ export class Upstream extends DurableObject {
     for (const r of this.sql.exec('SELECT q, s, t FROM hot ORDER BY seq').toArray()) this.hot.set(r.q, { s: r.s, t: r.t });
     if (this.hot.size) this.hotSave();
   }
-  hotSave() { this.kvSet('hot', JSON.stringify([...this.hot])); }
+  // 每次都存、不要節流：Durable Object 閒置就會被收掉，記憶體裡沒存的次數會丟（12/15 比對抓到）
+  hotSave() { if (this.writeLevel() >= 1) return; this.kvSet('hot', JSON.stringify([...this.hot])); }
   hotRecord(q) {
     q = normName(q);
     if (mbLen(q) < 2 || mbLen(q) > this.cfg.hot_max_len) return;
@@ -145,6 +170,7 @@ export class Upstream extends DurableObject {
     try { const d = JSON.parse(r[0].data); return d && typeof d === 'object' ? d : null; } catch { return null; }
   }
   cacheWrite(ns, key, data) {
+    if (this.writeLevel() >= 1) return;   // 省寫入：不存快取（下一位查同樣東西會再向官方抓一次）
     try {
       this.sql.exec('INSERT INTO cache (k, ns, data, at) VALUES (?, ?, ?, ?) ON CONFLICT(k) DO UPDATE SET data = excluded.data, at = excluded.at',
         ns + '\u0000' + key, ns, JSON.stringify(data), now());
@@ -201,7 +227,7 @@ export class Upstream extends DurableObject {
     const b = toStr(body).replace(/<[^>]*>/g, '').replace(/\s+/gu, ' ');
     this.ulog.push({ t: now(), s: stage, c: code, e: mbSub(err, 0, 80), b: mbSub(b, 0, 80) });
     this.ulog = this.ulog.slice(-60);
-    this.kvSet('upstream-log', JSON.stringify(this.ulog));
+    if (this.writeLevel() === 0) this.kvSet('upstream-log', JSON.stringify(this.ulog));   // 省寫入時只留在記憶體
   }
 
   /** 並行 GET（PHP http_multi）。每次被呼叫時有子請求額度（rq.sub），用完的當成連線失敗 */
@@ -341,6 +367,7 @@ export class Upstream extends DurableObject {
   async recordsIngest(rq, maxPages, skipIfBusy = false) {
     // 同一時間只跑一份（PHP 用檔案鎖）；訪客觸發的補抓遇到正在跑就算了
     if (this.ingesting) { if (skipIfBusy) return { added: 0, pages: 0, lastId: 0 }; try { await this.ingesting; } catch {} }
+    if (this.writeLevel() >= 2) return { added: 0, pages: 0, lastId: 0, paused: true };   // 今天快寫滿了：明天 08:00 再收（官方最多往回 20 頁）
     const run = (async () => {
       const state = JSON.parse(this.kvGet('records-state') || '{"lastId":0,"at":0}');
       if (skipIfBusy && now() - toInt(state.at) <= 600) return { added: 0, pages: 0, lastId: toInt(state.lastId) };
@@ -525,6 +552,10 @@ export class Upstream extends DurableObject {
     try { b = await req.json(); } catch { return Response.json({ ok: false, error: 'bad json' }, { status: 400 }); }
     const kind = b?.kind, d = b?.data;
     const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+    // 搬資料也算在每天的寫入額度裡：寫到 write_import 就停，剩下的明天再搬（成交是 INSERT OR IGNORE，重搬不會重複）
+    if (kind !== 'status' && this.meter.w >= this.cfg.write_import) {
+      return Response.json({ ok: false, error: 'budget', written: this.meter.w, limit: this.cfg.write_import, resetsAt: '00:00 UTC' }, { status: 429 });
+    }
     switch (kind) {
       case 'dict': {
         // SiteGround 學了好幾個月的為主，Worker 自己學到、SiteGround 沒有的接在後面
@@ -581,10 +612,22 @@ export class Upstream extends DurableObject {
         const all = this.alerts.read();
         const ms = Object.values(all);
         const rc = this.sql.exec('SELECT MIN(day) AS a, MAX(day) AS b, MAX(id) AS m FROM records').toArray()[0];   // 不數總筆數：COUNT(*) 會讀全部的列
-        return Response.json({ ok: true, dict: { ids: this.dict.ids.size, ko: this.dict.ko.size, zh: this.dict.zh.size }, hot: this.hot.size,
+        return Response.json({ ok: true, today: { day: this.meter.day, written: this.meter.w, read: this.meter.r, level: this.writeLevel() }, dict: { ids: this.dict.ids.size, ko: this.dict.ko.size, zh: this.dict.zh.size }, hot: this.hot.size,
           records: { from: rc.a, to: rc.b, maxId: rc.m, lastId: toInt(JSON.parse(this.kvGet('records-state') || '{}').lastId) },
           members: { n: ms.length, bound: ms.filter(m => m.token).length, enabled: ms.filter(m => m.enabled && m.token && !m.revoked).length,
-            discord: ms.filter(m => m.discord).length, email: ms.filter(m => m.email).length },
+            discord: ms.filter(m => m.discord).length, email: ms.filter(m => m.email).length, emailRevoked: ms.filter(m => m.email && m.revoked).length, emailOnlyRevoked: ms.filter(m => m.email && !m.discord && m.revoked).length,
+            // 通知管道組合與發送紀錄，只有數字和日期（每個商品＋條件只留最後一次發送的時間，沒記走哪個管道）
+            channels: { emailOnly: ms.filter(m => m.email && !m.discord).length, discordOnly: ms.filter(m => m.discord && !m.email).length,
+              both: ms.filter(m => m.email && m.discord).length, none: ms.filter(m => !m.email && !m.discord).length },
+            sends: (() => {
+              const t30 = now() - 30 * 86400, all = [];
+              for (const m of ms) for (const v of Object.values(isObj(m.sent) ? m.sent : {})) if (isObj(v) && toInt(v.at) > 0) all.push({ at: toInt(v.at), e: !!m.email, d: !!m.discord });
+              const r = all.filter(x => x.at >= t30), day = t => twDay(t);
+              return { kept: all.length, latest: all.length ? day(Math.max(...all.map(x => x.at))) : null, earliest: all.length ? day(Math.min(...all.map(x => x.at))) : null,
+                last30: r.length, last30Email: r.filter(x => x.e).length, last30Discord: r.filter(x => x.d).length,
+                watching: new Set(ms.filter(m => m.enabled && m.token && !m.revoked).flatMap(m => (m.items ?? []).map(it => toStr(it?.n ?? '') + (it?.x ? '|=' : '')))).size,
+                last30Days: [...new Set(r.map(x => day(x.at)))].sort(), membersWithSends: ms.filter(m => isObj(m.sent) && Object.keys(m.sent).length).length };
+            })() },
           learn: Object.keys(JSON.parse(this.kvGet('learn-state') || '{"tried":{}}').tried ?? {}).length });
       }
     }
@@ -592,7 +635,8 @@ export class Upstream extends DurableObject {
   }
 
   // ───── 入口：Worker 轉進來的 /api/*.php ─────
-  async fetch(req) {
+  async fetch(req) { try { return await this.route(req); } finally { this.meterSave(); } }
+  async route(req) {
     const url = new URL(req.url);
     const G = phpGet(url);
     const rq = { ip: req.headers.get('x-client-ip') || '0.0.0.0', sub: this.cfg.subrequest_budget, deadline: null, dict: this.dict };
@@ -693,13 +737,16 @@ export class Upstream extends DurableObject {
       case '/itemimg': return this.itemImg(rq, toStr(G.id));
       // 每 10 分鐘的排程分三段，各自是一次 Durable Object 請求（免費版每次請求最多 50 個子請求）
       case '/cron/tick': {
+        this.meterSave(true);
         try { const r = await this.recordsIngest(rq, 20); return new Response(`成交：新增 ${r.added} 筆，抓取 ${r.pages} 頁，最新 id ${r.lastId}`); } catch (e) { return new Response('成交失敗：' + e); }
       }
       case '/cron/alerts': {
         if (this.env.ALERTS_ENABLED !== '1') return new Response('價格提醒：並行期間暫停（ALERTS_ENABLED 不是 1）');
+        if (this.writeLevel() >= 2) return new Response(`價格提醒：今天寫入快滿（${this.meter.w} 列），先暫停`);
         try { return new Response(await this.alerts.run(rq)); } catch (e) { return new Response('價格提醒失敗：' + e); }
       }
       case '/cron/learn': {
+        if (this.writeLevel() >= 1) return new Response(`學韓文名：今天寫入偏多（${this.meter.w} 列），先暫停`);
         try { return new Response(await this.learnKo(rq, 4)); } catch (e) { return new Response('學韓文失敗：' + e); }
       }
       case '/alerts': try { return await this.alerts.handle(req, rq.ip); } catch (e) { console.log('alerts', String(e)); return fail(req, 'busy', 503); }

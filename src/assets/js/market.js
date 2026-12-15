@@ -1,5 +1,5 @@
 // 市場查價器：市價比較、批次採購、資料管理
-import { $, $$, T, api, esc, fmt, fmtWan, rates, loadFx, store, copy, toast, normName, petImgSrc, itemImgSrc, downloadCsv, debounce, PREVIEW, spriteImg, emptyState, runningState, tipHtml, dn, LANG, kn, BASE } from './core.js';
+import { $, $$, T, api, esc, fmt, fmtWan, rates, loadFx, store, copy, toast, normName, petImgSrc, itemImgSrc, downloadCsv, debounce, PREVIEW, spriteImg, emptyState, runningState, tipHtml, dn, LANG, kn, BASE, fetchMarketNames } from './core.js';
 import { tierOf } from './petcalc.js';
 import { lineChart } from './chart.js';
 import { tradeStats, dailyWeighted, pricingRef, trialPrice, inPeriod, stripBr, twTime, FEE } from './mkstats.js';
@@ -790,7 +790,7 @@ async function suggNames() {
   } catch { /* 略 */ }
   // 市場上實際出現過的道具名稱（tools/market-names.mjs 抓官方攤位與成交紀錄），例如「一包生命藥(400)」「一箱壽喜鍋」
   try {
-    const mk = await fetch(BASE + 'data/market-names.json', { cache: 'no-cache' }).then(r => r.json());
+    const mk = await fetchMarketNames();
     (mk.items || []).forEach(n => names.add(kn(n)));
   } catch { /* 略 */ }
   SUGG = [...names].filter(Boolean).map(n => [n, normName(n)]);

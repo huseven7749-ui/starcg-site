@@ -183,6 +183,11 @@ export async function loadFx() {
 }
 
 // ───── API ─────
+/** 市場道具名稱（GitHub 每週更新）：Worker 直接拿 GitHub 上最新的那份；拿不到就用部署時帶上去的 */
+export async function fetchMarketNames() {
+  try { const r = PREVIEW ? null : await fetch(`${BASE}api/market-names.php`); if (r?.ok) return await r.json(); } catch { /* 用下面那份 */ }
+  return (await fetch(`${BASE}data/market-names.json`, { cache: 'no-cache' })).json();
+}
 export async function api(name, params = {}, { timeout = 30000 } = {}) {
   if (PREVIEW) return demoApi(name, params); // 預覽版沒有後端，直接用示範資料
   const sp = new URLSearchParams();

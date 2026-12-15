@@ -147,22 +147,97 @@ PHP 版（`php -S` 跑原本的 `dist/api`）和 Worker 版（`wrangler dev`）�
 - 切換當天要再下載一次 `cache.zip`，做正式搬移，步驟一樣。
 - **SiteGround 的 GitHub Actions**：切換當天才停用（見下面 S5 清單），現在不動，SiteGround 照常部署。
 
-### S5 切換當天清單（草稿）
-1. 使用者再下載一次 `cache.zip`，然後執行：
-   - `node worker/scripts/import-sg.mjs <解壓後的 cache>`
-   - `node worker/scripts/import-sg.mjs --admin-key <同一個資料夾>`
-2. `wrangler.toml` 改成 `ALERTS_ENABLED = "1"`，再執行 `node worker/scripts/deploy.mjs`。
-3. 把 starcg.online 接到 Worker：在 `wrangler.toml` 加 custom domain，DNS 由【菲律賓】分部處理，MX、SPF、DKIM、DMARC、google-site-verification 不能刪。
-4. GitHub：
-   - 把 `.github/workflows/deploy.yml` 移到 `.github/workflows-archive/deploy-siteground.yml`。移到這裡就不會再觸發，檔案也還在。
-   - `market-names.yml` 最後「觸發 Deploy」那一步拿掉。名稱清單照樣每週 commit，下次手動部署時上線。
-5. 使用者在 SiteGround 關掉 cron。
-6. 執行 `node worker/scripts/import-sg.mjs --remove`，刪掉搬資料金鑰，再刪掉 `cache.zip` 和解壓的資料夾。
+### 試搬後發現：免費版每天寫入列數用完（12/13）＋之後怎麼避免
+**發生了什麼**
+- 試搬寫了 26 萬筆成交，每筆在本機實測要寫 2 列（資料 1 列＋按日期找的索引 1 列），合計約 52 萬列。
+- 這超過 Durable Object 免費版「每天寫入 10 萬列」的上限。上限在 00:00 UTC（台灣 08:00）重置。
+- 用完之後，整個 Durable Object 連讀取都回錯誤。
+- 正式站還在 SiteGround，使用者看不到。
 
-### 要總主控決定的一件事：排程上線的心得
-- 現在 GitHub 每天台灣 00:10 會重新建置一次，日期設在未來的心得到那天會自動上線。改成手動部署後，這個功能就沒了。目前沒有排在未來的心得。
-- 推薦做法：在這台電腦的「工作排程器」加一個每天 00:10 執行 `node worker/scripts/deploy.mjs` 的工作。電腦沒開的話，下次開機補跑。
-- 這是固定的系統設定，要使用者同意才加。
+**平常一天寫幾列（本機實測每種動作的列數 × SiteGround 實際的量）**
+
+| 項目 | 實測每次幾列 | 一天的量 | 一天約幾列 |
+|---|---|---|---|
+| 收成交（每 10 分鐘） | 新增 2、120 天後刪掉 1 | 約 2,600～3,800 筆（12/11～12/14 實際） | 約 7,700～11,400 |
+| 查價／成交查詢的快取 | 新的 3～5、改寫 2～3、隔天清掉 1 | 約 3,100 個（SiteGround 一天留下的快取檔） | 約 15,500 |
+| 熱門搜尋 | 每次查價 1 | 查價次數沒有紀錄，用快取檔數的 2 倍估 | 約 6,000 |
+| 排程本身（收成交狀態、學韓文名、中韓對照、記帳） | 約 3～4 | 144 次 | 約 600 |
+| 每日動態 | 重算一次約 2～3（以前的日子整天存成一列） | 最多 144 次 | 約 400 |
+| 價格提醒 | 每 10 分鐘：會員資料 1＋每個盯的商品 2 | 144 次 × 盯的商品數 N | 144 × (1＋2N)：只發 Discord 後最多 5 位 × 3 個＝15，約 4,500 |
+| 瀏覽統計 | 存在 D1，不算在這裡 | 約 800 次瀏覽 | D1 另有自己每天 10 萬列的額度，約用 4,000 |
+
+- 合計約 3.5 萬～3.9 萬列，大約是上限的四成。查價次數是估的，正式上線後看 `--status` 的 today.written 就是實際數字。
+
+**保護（新加）：Worker 自己記帳，正式站不會因為額度停擺**
+- 每一句 SQL 寫了幾列都記下來，記在 `--status` 的 `today`。
+- 今天寫到 6 萬列：不存查價快取、熱門搜尋、中韓對照、失敗紀錄，也不跑學韓文。查價照樣能用，只是每次都向官方抓。
+- 寫到 8.5 萬列：連收成交、價格提醒排程也先停，台灣 08:00 自動恢復。恢復後最多往回補 20 頁成交，停太久的話中間那段會缺，只影響每日動態的統計。
+- 搬資料寫到 4 萬列就停，回「budget」。`import-sg.mjs` 會說明天再跑同一個指令，已搬的會略過。
+- 本機測試 `sh worker/test/guard-test.sh` 8/8 通過：三段都會啟動，額度快滿時查價、狀態頁照常回應。
+- 注意：10 萬列是整個 Cloudflare 帳號共用的。這個帳號如果還有別的網站用 Durable Object，會一起算。
+
+**讀取**
+- 上限每天 500 萬列。
+- 每日動態改成以前的日子只讀 1 列，今天的最多約 3,300 列，最多重算 144 次，一天不到 50 萬。
+
+### 切換當天的成交：不會再爆額度
+- 26 萬筆歷史成交已經在 Worker 裡了，不用再搬。
+- 從 12/13 起，Worker 自己的排程每 10 分鐘也在收新成交，跟 SiteGround 同時收。
+- 切換當天只要補 Worker 漏掉的那幾小時，例如 12/13 停擺那段：`import-sg.mjs <資料夾> --days 14`。
+  - 只送最近 14 天的成交（約 4 萬多筆）。
+  - Worker 已經有的只讀不寫，漏掉的才寫，估計幾千列。
+  - 會員、中韓對照、熱門、統計加起來不到 100 列（D1 另計）。
+- 切換當天的總量約是平常的 4 萬列加上幾千列，在上限一半左右。
+- 12/15 實際比對（總筆數，SiteGround－Worker）：12/13 少 1,045 筆、12/14 少 488 筆，合計 1,533 筆，補進去約 3,100 列。12/11、12/12 兩邊完全一樣。
+- 萬一差額比預期多，搬到 4 萬列就自動停，隔天接著搬。
+- 不用改成只存每日彙總：每日動態要用每一筆成交算中位數等數字，存逐筆一天只占約 1 萬列。
+- 不用升級付費方案。
+
+### 排程上線的心得（總主控 12/13：用 Worker 處理，不動工作排程器）
+- 部署時（`deploy.mjs` 的第 3 步 `worker/scripts/schedule-variants.mjs`），把「之後網站內容會變的日期」各預先建置一份，存在 `dist/__v/<日期>/`，只存跟今天不同的頁面。這些日期是日期排在未來的心得，和置頂到期的隔天。
+- Worker 依台灣今天的日期，回「日期不晚於今天」的最新那份。所以心得到那天台灣 00:00 就出現，比原本的 00:10 還早。
+- `/__v/` 不能直接看：未來的心得在那天之前，網址打得出來也是 404。
+- 最多預先建 12 個日期，更後面的下次部署再建。
+- 本機測試 `sh worker/test/schedule-test.sh` 14/14 通過。測法是假裝昨天部署，一篇排今天、一篇排明天：今天那篇在列表、sitemap 和文章頁都出現，明天那篇都沒有。
+- 頁面因此改成先經過 Worker，每次瀏覽頁面算 1 次 Worker 請求（免費每天 10 萬次）。帶雜湊的 CSS／JS、圖示、怪物圖、心得圖片、資料檔照舊直接給，不算次數。
+- 同時補上 SiteGround `.htaccess` 的兩個轉址：http → https、www → 不帶 www。
+
+### 價格提醒停止 Email（使用者 2026-12-13 決定，只留 Discord）
+- Worker 版只發 Discord。設定頁拿掉 Email 欄位，加一行「Email 通知已停止，請改用 Discord Webhook。」（中文、韓文都有）。不用 Resend。
+- 舊的 Email 資料還留在會員資料裡，但不寄、也不回給設定頁。站長管理頁可以逐筆清除。
+- 停止通知信：`tools/one-off/email-stop-notice.php`，內文和核准稿一字不差。
+  - 用 SiteGround 網站原本的寄信函式和寄件人 `noreply@starcg.online`，一人一封，互相看不到地址。
+  - 放在 `public_html` 外面，用一次性的 Cron Job 執行，不 push、不動正式站的檔案。
+  - 先不帶參數跑一次（只數人數），總主控說「寄」之後才帶 `send` 跑。寄過會留 `done.flag`，重跑不會再寄。
+  - 只回報封數。成功是指主機收下信，不代表一定進收件匣。
+
+### 市場道具名稱每週更新
+- GitHub Actions「更新市場名稱」每週一照常跑，把新名稱 commit 到 main（12/14 的 `7522c44` 已併進 `cf-worker`）。
+- 搬家後網頁改向 `/api/market-names.php` 拿名稱，Worker 直接讀 GitHub main 上那一份，快取 6 小時。所以不用重新部署，也不用金鑰。
+- GitHub 連不上時，用部署時帶上去的那份。前提是 GitHub 倉庫維持公開；改成私人的話，名稱要等下次部署才更新。
+- 切換後 workflow 要拿掉「觸發部署」那一步（已備在 `cf-cutover`），不然會去叫已經停用的 SiteGround 部署而失敗。
+
+### S5 切換清單（目標 2026-12-22；切換用的改動在本機分支 `cf-cutover`，還沒合併）
+**切換前**
+1. 停止 Email 的通知信寄出（等總主控說「寄」）。
+2. 12/21 看 `node worker/scripts/import-sg.mjs --status`：today.written 要在 5 萬以內。
+
+**切換當天（照順序）**
+1. 使用者在 SiteGround 關掉 Cron Jobs。要最先做，減少兩邊都發提醒。SiteGround 版在有人開網頁時也會順便檢查提醒（`stats.php`），所以要等 DNS 都換過來才會完全停，這段時間會員偶爾可能收到兩次。從下載 zip 到切換完成之間，會員改的設定不會帶過去，所以要連著做。
+2. 使用者下載 `cache.zip`，然後：
+   - `node worker/scripts/import-sg.mjs <解壓後的 cache> --days 14`：成交只補差額，會員、統計、對照照新的覆蓋。
+   - `node worker/scripts/import-sg.mjs --admin-key <同一個資料夾>`
+3. 【菲律賓】分部刪掉 starcg.online、www 指向 SiteGround 的 A／CNAME 記錄，先把原值記下來（要退回時用）。MX、SPF、DKIM、DMARC、google-site-verification 不能動。
+4. 緊接著合併 `cf-cutover`，執行 `node worker/scripts/deploy.mjs`。第 3 步做完到這步完成之間網站會打不開，所以兩步要約好時間連著做。這次部署會：
+   - 讓 Cloudflare 自動建 starcg.online、www 的記錄，指到 Worker。
+   - 打開價格提醒（`ALERTS_ENABLED = "1"`）。
+   - 把 SiteGround 部署流程移到 `.github/workflows-archive/`，不再執行但留作備份；`market-names.yml` 不再觸發部署。
+5. 檢查：首頁、查價、韓文站、`/api/status.php`、http 和 www 轉址；價格提醒設定頁沒有 Email 欄位、測試通知發得到 Discord；站長頁能登入；`/api/market-names.php` 的標頭 X-Names-Source 是 github。
+6. 推上 GitHub：要總主控同意才 push。推之前先合併 origin/main（每週名稱更新會自己 commit）。當天就要推，不然別人推 main 還是會部署到 SiteGround。推完到 Actions 手動跑一次「更新市場名稱」，確認沒有再觸發部署。
+7. 執行 `node worker/scripts/import-sg.mjs --remove`，刪掉搬資料金鑰；刪掉 `cache.zip` 和解壓的資料夾。
+8. 這一天別做其他大量寫入。萬一真的寫多了，Worker 會自己先停次要的寫入，不會停擺。
+
+**要退回 SiteGround 時**：請【菲律賓】把第 3 步記下的 A／CNAME 記錄改回去，再開回 Cron Jobs。SiteGround 的檔案和資料在 2027-01-01 到期前都不刪。
 
 ## 一、盤點
 
