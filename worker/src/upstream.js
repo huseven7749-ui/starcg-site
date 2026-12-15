@@ -218,15 +218,15 @@ export class Upstream extends DurableObject {
     return this.tok;
   }
   /**
-   * 排隊等額度。keep：要留幾次給更急的人（使用者查詢的第 1 頁 0、後面的頁 1、排程 5），
+   * 排隊等額度。keep：要留幾次給更急的人（使用者查詢的第 1 頁 0、後面的頁 1、排程 4），
    * 所以排程不會把額度用光，大查詢也不會卡住別人的小查詢。等太久回 false。
    */
   async pace(n, maxWaitSec, keep = 0, bg = false) {
     if (this.cfg.no_limits) return true;
-    const end = Date.now() + maxWaitSec * 1000;
+    const t0 = Date.now(), end = t0 + maxWaitSec * 1000;
     while (true) {
       const t = Date.now(), lack = n + keep - this.tokens();
-      const at = bg && this.userFly > 0 ? t + 250 : Math.max(t, this.paceNext, lack > 0 ? t + lack * this.cfg.upstream_refill * 1000 : 0);
+      const at = bg && this.userFly > 0 && t - t0 < 8000 ? t + 250 : Math.max(t, this.paceNext, lack > 0 ? t + lack * this.cfg.upstream_refill * 1000 : 0);
       if (at <= t) { this.tok -= n; this.paceNext = t + this.cfg.upstream_gap * 1000 * n; return true; }
       if (t >= end || (!bg && at > end)) return false;
       await sleep(Math.min(at - t, 400));
@@ -235,7 +235,8 @@ export class Upstream extends DurableObject {
   async backoff(sec, limited = true) {
     if (this.cfg.no_limits) { await sleep(sec * 1000); return; }
     this.paceNext = Math.max(this.paceNext, Date.now() + sec * 1000);
-    if (limited) this.tok = Math.min(this.tokens(), 1 - sec / this.cfg.upstream_refill);   // 429：桶空了，照官方說的秒數後才有 1 次（503 是官方整體忙，不影響額度）
+    // 429：桶空了，官方說幾秒後會有 1 次，就剛好等到那時（Cloudflare 的對外 IP 是共用的，多等額度會被別人用掉）。503 是官方整體忙，不影響額度
+    if (limited) { this.tokens(); this.tok = 1 - sec / this.cfg.upstream_refill; }
   }
   cooldown() { return Math.max(0, this.cooldownUntil - now()); }
   cooldownSet(sec) { this.cooldownUntil = Math.max(this.cooldownUntil, now() + sec); this.kvSet('cooldown', String(this.cooldownUntil)); }
@@ -265,7 +266,7 @@ export class Upstream extends DurableObject {
         const bytes = new Uint8Array(await r.arrayBuffer());
         out[url] = { code: r.status, body: new TextDecoder().decode(bytes), bodyBytes: bytes, err: null };
         // 診斷用：只記來源（哪支 API）、距離上一個請求幾毫秒、狀態、官方的理由；不記查了什麼
-        if (off) console.log('UP ' + JSON.stringify({ v: 4, tok: Math.round(this.tok * 10) / 10, t: t0, k: rq.kind, gap, fly, c: r.status, ms: Date.now() - t0, ...(r.status === 200 ? {} : { sv: r.headers.get('server'), ra: r.headers.get('retry-after'), b: out[url].body.replace(/\s+/g, ' ').slice(0, 110) }) }));
+        if (off) console.log('UP ' + JSON.stringify({ v: 5, tok: Math.round(this.tok * 10) / 10, t: t0, k: rq.kind, gap, fly, c: r.status, ms: Date.now() - t0, ...(r.status === 200 ? {} : { sv: r.headers.get('server'), ra: r.headers.get('retry-after'), b: out[url].body.replace(/\s+/g, ' ').slice(0, 110) }) }));
       } catch (e) { out[url] = { code: 0, body: null, err: String(e?.message || e) }; if (off) console.log('UP ' + JSON.stringify({ t: t0, k: rq.kind, gap, fly, c: 0, ms: Date.now() - t0, b: String(e?.message || e).slice(0, 80) })); }
       finally { if (off) this.upFly--; }
     };
@@ -297,7 +298,7 @@ export class Upstream extends DurableObject {
         const chunk = todo.slice(i, i + (this.cfg.no_limits || this.tokens() >= 4 ? conc : 1));   // 額度不多時一次只送一個
         i += chunk.length;
         const left = (rq.deadline - Date.now()) / 1000;
-        if (limited || left < 2 || !(await this.pace(chunk.length, left - 2, rq.bg ? 5 : chunk[0] > 1 ? 1 : 0, rq.bg))) { next.push(...chunk); continue; }
+        if (limited || left < 2 || !(await this.pace(chunk.length, left - 2, rq.bg ? Math.max(0, 4 - Math.floor((Date.now() - rq.t0) / 30000)) : chunk[0] > 1 ? 1 : 0, rq.bg))) { next.push(...chunk); continue; }
         const slots = await this.slotsAcquire(chunk.length, Math.min(8, left - 2));
         if (!slots && !this.cfg.no_limits) { next.push(...chunk); continue; }
         const urls = {};
@@ -685,7 +686,7 @@ export class Upstream extends DurableObject {
     const url = new URL(req.url);
     const G = phpGet(url);
     const rq = { ip: req.headers.get('x-client-ip') || '0.0.0.0', sub: this.cfg.subrequest_budget, deadline: null, dict: this.dict, kind: url.pathname, bg: url.pathname.startsWith('/cron/') };
-    if (rq.bg) rq.deadlineSec = 400;   // 排程不趕時間：讓路、放慢，但給足時間做完
+    if (rq.bg) { rq.deadlineSec = 400; rq.t0 = Date.now(); }   // 排程不趕時間：先留 4 次額度給使用者，每過 30 秒少留 1 次，免得人多時一直排不到
     const lang = G.lang === 'ko' ? 'ko' : 'zh';
     const sfx = lang === 'ko' ? '|ko' : '';
     const cfg = this.cfg;
