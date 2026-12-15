@@ -76,9 +76,9 @@ export class Upstream extends DurableObject {
   /** 寫入失敗（例如免費版每天寫入列數用完）只記 log、不讓整個請求失敗：查價照樣能用，只是這次沒存起來 */
   /** 今天寫入用到哪一級：0 正常、1 省著用（停次要寫入）、2 只留必要的 */
   writeLevel() { const w = this.meter.w; return w >= this.cfg.write_hard ? 2 : w >= this.cfg.write_soft ? 1 : 0; }
-  /** 把今天的讀寫列數存起來（每 10 分鐘的排程，和每多寫 2000 列時各存一次；存這一下也算 1 列） */
+  /** 把今天的讀寫列數存起來：每個請求結束時，多寫了 20 列以上就存（存一次算 1 列）。DO 閒置會被收掉，沒存的會少算，所以不能隔太久 */
   meterSave(force = false) {
-    if (!force && this.meter.w - this.meter.savedW < 2000) return;
+    if (!force && this.meter.w - this.meter.savedW < 20) return;
     this.meter.savedW = this.meter.w;
     this.kvSet('meter', JSON.stringify({ day: this.meter.day, w: this.meter.w, r: this.meter.r }));
   }
@@ -141,13 +141,8 @@ export class Upstream extends DurableObject {
     for (const r of this.sql.exec('SELECT q, s, t FROM hot ORDER BY seq').toArray()) this.hot.set(r.q, { s: r.s, t: r.t });
     if (this.hot.size) this.hotSave();
   }
-  /** 熱門搜尋每次查價都會變：最多一分鐘存一次（沒存到的在每 10 分鐘的排程補存），一天最多約 1,600 列 */
-  hotSave(force = false) {
-    if (this.writeLevel() >= 1) return;
-    if (!force && now() - (this.hotSavedAt ?? 0) < 60) { this.hotDirty = true; return; }
-    this.hotSavedAt = now(); this.hotDirty = false;
-    this.kvSet('hot', JSON.stringify([...this.hot]));
-  }
+  // 每次都存、不要節流：Durable Object 閒置就會被收掉，記憶體裡沒存的次數會丟（12/15 比對抓到）
+  hotSave() { if (this.writeLevel() >= 1) return; this.kvSet('hot', JSON.stringify([...this.hot])); }
   hotRecord(q) {
     q = normName(q);
     if (mbLen(q) < 2 || mbLen(q) > this.cfg.hot_max_len) return;
@@ -182,7 +177,6 @@ export class Upstream extends DurableObject {
     } catch (e) { console.log('cache write failed', ns, String(e)); }
     // 取代 cron/cleanup.php：每寫 200 次清一次超過 1 天的查價快取
     if (++this.cacheWrites % 200 === 0) { try { this.sql.exec("DELETE FROM cache WHERE ns IN ('market', 'history') AND at < ?", now() - 86400); } catch {} }
-    this.meterSave();
   }
 
   // ───── 限流、名額、節奏（PHP rate_allow／upstream_budget／upstream_slots_*／upstream_pace／upstream_backoff）─────
@@ -580,7 +574,7 @@ export class Upstream extends DurableObject {
         const merged = new Map();
         for (const [q, v] of Object.entries(d)) if (isObj(v)) merged.set(q, { s: Number(v.s) || 0, t: toInt(v.t) });
         for (const [q, v] of this.hot) if (!merged.has(q)) merged.set(q, v);
-        this.hot = merged; this.hotSave(true);
+        this.hot = merged; this.hotSave();
         return Response.json({ ok: true, hot: this.hot.size });
       }
       case 'records': {
@@ -621,7 +615,7 @@ export class Upstream extends DurableObject {
         return Response.json({ ok: true, today: { day: this.meter.day, written: this.meter.w, read: this.meter.r, level: this.writeLevel() }, dict: { ids: this.dict.ids.size, ko: this.dict.ko.size, zh: this.dict.zh.size }, hot: this.hot.size,
           records: { from: rc.a, to: rc.b, maxId: rc.m, lastId: toInt(JSON.parse(this.kvGet('records-state') || '{}').lastId) },
           members: { n: ms.length, bound: ms.filter(m => m.token).length, enabled: ms.filter(m => m.enabled && m.token && !m.revoked).length,
-            discord: ms.filter(m => m.discord).length, email: ms.filter(m => m.email).length,
+            discord: ms.filter(m => m.discord).length, email: ms.filter(m => m.email).length, emailRevoked: ms.filter(m => m.email && m.revoked).length, emailOnlyRevoked: ms.filter(m => m.email && !m.discord && m.revoked).length,
             // 通知管道組合與發送紀錄，只有數字和日期（每個商品＋條件只留最後一次發送的時間，沒記走哪個管道）
             channels: { emailOnly: ms.filter(m => m.email && !m.discord).length, discordOnly: ms.filter(m => m.discord && !m.email).length,
               both: ms.filter(m => m.email && m.discord).length, none: ms.filter(m => !m.email && !m.discord).length },
@@ -641,7 +635,8 @@ export class Upstream extends DurableObject {
   }
 
   // ───── 入口：Worker 轉進來的 /api/*.php ─────
-  async fetch(req) {
+  async fetch(req) { try { return await this.route(req); } finally { this.meterSave(); } }
+  async route(req) {
     const url = new URL(req.url);
     const G = phpGet(url);
     const rq = { ip: req.headers.get('x-client-ip') || '0.0.0.0', sub: this.cfg.subrequest_budget, deadline: null, dict: this.dict };
@@ -742,7 +737,6 @@ export class Upstream extends DurableObject {
       case '/itemimg': return this.itemImg(rq, toStr(G.id));
       // 每 10 分鐘的排程分三段，各自是一次 Durable Object 請求（免費版每次請求最多 50 個子請求）
       case '/cron/tick': {
-        if (this.hotDirty) this.hotSave(true);
         this.meterSave(true);
         try { const r = await this.recordsIngest(rq, 20); return new Response(`成交：新增 ${r.added} 筆，抓取 ${r.pages} 頁，最新 id ${r.lastId}`); } catch (e) { return new Response('成交失敗：' + e); }
       }

@@ -20,6 +20,8 @@ ok(`等級 2：排程不收成交、不跑提醒（寫 ${t.written - w0} 列，�
 await post('records', { rows: rows(900004000, 1000), lastId: 0 });
 const r = await post('records', { rows: rows(900006000, 1000), lastId: 0 });
 ok(`超過搬資料上限就回 budget（${r.error}，已寫 ${r.written}）`, r.error === 'budget');
+w0 = (await st()).written; await new Promise(r => setTimeout(r, 25000)); t = await st();
+ok(`閒置 25 秒（DO 被收掉再叫醒）後記帳還在（${w0} → ${t.written}，最多少 20）`, t.written >= w0 - 20);
 const s = await fetch(WK + '/api/status.php'); ok(`額度快滿時狀態頁照常（${s.status}）`, s.status === 200);
 for (const [n, c] of checks) console.log((c ? '✓ ' : '✗ ') + n);
 console.log(`${checks.filter(c => c[1]).length} / ${checks.length} 通過`);
