@@ -266,7 +266,7 @@ export class Upstream extends DurableObject {
         const bytes = new Uint8Array(await r.arrayBuffer());
         out[url] = { code: r.status, body: new TextDecoder().decode(bytes), bodyBytes: bytes, err: null };
         // 診斷用：只記來源（哪支 API）、距離上一個請求幾毫秒、狀態、官方的理由；不記查了什麼
-        if (off) console.log('UP ' + JSON.stringify({ v: 5, tok: Math.round(this.tok * 10) / 10, t: t0, k: rq.kind, gap, fly, c: r.status, ms: Date.now() - t0, ...(r.status === 200 ? {} : { sv: r.headers.get('server'), ra: r.headers.get('retry-after'), b: out[url].body.replace(/\s+/g, ' ').slice(0, 110) }) }));
+        if (off) console.log('UP ' + JSON.stringify({ v: 6, tok: Math.round(this.tok * 10) / 10, t: t0, k: rq.kind, gap, fly, c: r.status, ms: Date.now() - t0, ...(r.status === 200 ? {} : { sv: r.headers.get('server'), ra: r.headers.get('retry-after'), b: out[url].body.replace(/\s+/g, ' ').slice(0, 110) }) }));
       } catch (e) { out[url] = { code: 0, body: null, err: String(e?.message || e) }; if (off) console.log('UP ' + JSON.stringify({ t: t0, k: rq.kind, gap, fly, c: 0, ms: Date.now() - t0, b: String(e?.message || e).slice(0, 80) })); }
       finally { if (off) this.upFly--; }
     };
@@ -650,6 +650,14 @@ export class Upstream extends DurableObject {
         for (const [k, v] of Object.entries(cur.tried ?? {})) if (toInt(v) > toInt(tried[k])) tried[k] = v;
         this.kvSet('learn-state', JSON.stringify({ tried }));
         return Response.json({ ok: true, tried: Object.keys(tried).length });
+      }
+      case 'took': {
+        // 每筆快取的耗時（毫秒）、抓了幾頁、缺幾頁；不含查了什麼
+        const out = [];
+        for (const r of this.sql.exec("SELECT ns, data FROM cache WHERE ns IN ('market', 'history') AND at >= ?", toInt(d))) {
+          try { const d = JSON.parse(r.data); out.push([r.ns, d.fetchedAt, d.tookMs, d.pages?.fetched ?? 1, d.pages?.failed?.length ?? 0]); } catch {}
+        }
+        return Response.json({ ok: true, rows: out });
       }
       case 'status': {
         // 只回數量，不回內容

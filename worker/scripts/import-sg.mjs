@@ -64,6 +64,17 @@ async function status(base) {
 
 if (args[0] === '--status') { await status(args[1] || DEFAULT_BASE); process.exit(0); }
 
+if (args[0] === '--took') {   // --took <從幾點（台灣時間 ISO）> [到幾點]：真實查詢的耗時分布
+  const from = Date.parse(args[1] + '+08:00') / 1000, to = args[2] ? Date.parse(args[2] + '+08:00') / 1000 : Infinity;
+  const r = await post(DEFAULT_BASE, 'took', from);
+  const show = (n, x) => { const t = x.map(a => a[2] / 1000).sort((a, b) => a - b), q = p => t[Math.min(t.length - 1, Math.floor(t.length * p))];
+    console.log(t.length ? `${n}：${t.length} 筆 中位 ${q(.5).toFixed(1)}s 75% ${q(.75).toFixed(1)}s 90% ${q(.9).toFixed(1)}s 最慢 ${t.at(-1).toFixed(1)}s 不完整 ${x.filter(a => a[4] > 0).length}` : `${n}：無`); };
+  if (!r.ok) { console.log('失敗', r.error); process.exit(1); }
+  const R = r.rows.filter(a => a[1] >= from && a[1] < to), m = R.filter(a => a[0] === 'market');
+  show('查價', m); show('  1 頁', m.filter(a => a[3] + a[4] <= 1)); show('  2～4 頁', m.filter(a => a[3] + a[4] > 1 && a[3] + a[4] < 5)); show('  5 頁以上', m.filter(a => a[3] + a[4] >= 5)); show('成交紀錄', R.filter(a => a[0] === 'history'));
+  process.exit(0);
+}
+
 const di = args.indexOf('--days');
 const DAYS = di >= 0 ? Number(args.splice(di, 2)[1]) : 0;
 const dir = args[0];
