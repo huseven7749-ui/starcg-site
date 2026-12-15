@@ -1,5 +1,5 @@
 # 每週更新市場搜尋建議的道具名稱：跑 tools/market-names.mjs 抓官方市場攤位＋最近成交紀錄（一次一頁、約 1 秒 1 頁，不平行）
-# 名稱清單有變才 commit static/data/market-names.json，接著觸發 Deploy 讓網站馬上用到新清單
+# 名稱清單有變才 commit static/data/market-names.json，網站會自己讀 main 上的新清單（最慢約 6 小時）
 # 手動執行：GitHub 倉庫 → Actions → 「更新市場名稱」→ Run workflow（可填成交紀錄頁數，預設 200）
 name: 更新市場名稱
 on:
@@ -48,4 +48,4 @@ jobs:
           [ -n "$ok" ] || { echo "::error::推不上 main"; exit 1; }
           echo "已更新：$N"
           echo "pushed=1" >> "$GITHUB_OUTPUT"
-      # 2026-12 搬到 Cloudflare 後不再自動部署：新的名稱清單在下次本機部署（node worker/scripts/deploy.mjs）時上線
+      # 2026-12 搬到 Cloudflare 後不用再觸發部署：網站的 /api/market-names.php 直接讀 main 上這份清單（快取 6 小時）
